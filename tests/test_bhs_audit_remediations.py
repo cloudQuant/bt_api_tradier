@@ -86,3 +86,48 @@ def test_bhs_01_blocks_protocol_relative_ssrf_path_traversal_and_header_crlf() -
         assert recorded[-1].url.params["greeks"] == "true"
     finally:
         feed.disconnect()
+
+
+def test_bhs_02_secret_kv_redaction_oauth_state_constant_time_and_session_gen_sync() -> None:
+    from bt_api_tradier.auth import verify_oauth_state
+    from bt_api_tradier.direct_write_provider import TradierDirectWriteProvider
+    from bt_api_tradier.errors import redact_tradier_sensitive_data
+    from bt_api_tradier.typed_ports import create_tradier_account_session_port
+
+    # 1. URL/form/JSON secret key-value redaction even without CredentialBinding
+    raw_msg = (
+        'POST /oauth/accesstoken?code=authcode999&client_secret=csec888 '
+        'failed: {"access_token": "tok777", "refresh_token": "ref666"}'
+    )
+    scrubbed = redact_tradier_sensitive_data(raw_msg)
+    for leaked in ("authcode999", "csec888", "tok777", "ref666"):
+        assert leaked not in scrubbed
+    assert "***REDACTED***" in scrubbed
+
+    # 2. Constant-time OAuth state verification
+    assert verify_oauth_state("state-abc-123", "state-abc-123") is True
+    assert verify_oauth_state("state-abc-123", "state-abc-124") is False
+    assert verify_oauth_state("", "") is False
+    assert verify_oauth_state("state\r\n1", "state\r\n1") is False
+    assert verify_oauth_state(None, "state-abc-123") is False
+
+    # 3. Empty/control-char OAuth code rejected before wire & session generation syncs with writer
+    feed = build_mock_feed(market_type="STK", environment="sandbox")
+    writer = TradierDirectWriteProvider(feed, route="TRADIER___STK")
+    session = create_tradier_account_session_port(
+        feed, on_generation_bump=writer.bump_session_generation
+    )
+    try:
+        for bad_code in ("", "   ", "abc\ndef", "abc def"):
+            with pytest.raises(ContractError):
+                feed.exchange_oauth_access_token(code=bad_code)
+
+        assert session.session_generation() == 1
+        assert writer.current_session_generation() == 1
+        assert session.refresh_and_bump() is True
+        assert session.session_generation() == 2
+        assert writer.current_session_generation() == 2
+        assert session.bump_generation() == 3
+        assert writer.current_session_generation() == 3
+    finally:
+        feed.disconnect()

@@ -17,7 +17,8 @@ Implements 7 neutral L0 provider ports from `bt_api_base.contracts.ports`:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -63,64 +64,85 @@ __all__ = [
 
 
 class TradierAccountSessionAdapter(AccountSessionPort):
-    """Account session port verified via `GET /v1/user/profile`."""
+    """Thread-safe account session port verified via `GET /v1/user/profile`."""
 
-    def __init__(self, feed: TradierRequestData) -> None:
+    def __init__(
+        self,
+        feed: TradierRequestData,
+        *,
+        on_generation_bump: Callable[[], int | None] | None = None,
+    ) -> None:
         self._feed = feed
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
+        self._on_generation_bump = on_generation_bump
+
+    def _advance_generation_locked(self) -> int:
+        if self._on_generation_bump is not None:
+            synced = self._on_generation_bump()
+            if isinstance(synced, int) and synced > self._generation:
+                self._generation = synced
+                return self._generation
+        self._generation += 1
+        return self._generation
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            gen = self._advance_generation_locked()
+            self._verified_ok = False
+            return gen
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def refresh_and_bump(self, *, refresh_token: str | None = None) -> bool:
         """Refresh Partner OAuth `access_token` (`POST /oauth/refreshtoken`) & bump generation."""
-        if self._feed.is_closed:
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.refresh_oauth_access_token(refresh_token=refresh_token)
-            raw = resp.get_input_data()
-            ok = (
-                isinstance(raw, Mapping)
-                and not is_tradier_payload_error(raw)
-                and bool(raw.get("access_token"))
-            )
-            if ok:
-                self._generation += 1
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed:
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.refresh_oauth_access_token(refresh_token=refresh_token)
+                raw = resp.get_input_data()
+                ok = (
+                    isinstance(raw, Mapping)
+                    and not is_tradier_payload_error(raw)
+                    and bool(raw.get("access_token"))
+                )
+                if ok:
+                    self._advance_generation_locked()
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def verify_once(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.get_user_profile()
-            raw = resp.get_input_data()
-            ok = (
-                isinstance(raw, Mapping)
-                and not is_tradier_payload_error(raw)
-                and isinstance(raw.get("profile"), Mapping)
-            )
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.get_user_profile()
+                raw = resp.get_input_data()
+                ok = (
+                    isinstance(raw, Mapping)
+                    and not is_tradier_payload_error(raw)
+                    and isinstance(raw.get("profile"), Mapping)
+                )
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def is_ready(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            return False
-        return self._verified_ok
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                return False
+            return self._verified_ok
 
 
 class TradierMarketSessionAdapter(MarketSessionProviderPort):
@@ -335,8 +357,10 @@ def create_tradier_account_stream_port(
 
 def create_tradier_account_session_port(
     feed: TradierRequestData,
+    *,
+    on_generation_bump: Callable[[], int | None] | None = None,
 ) -> TradierAccountSessionAdapter:
-    return TradierAccountSessionAdapter(feed)
+    return TradierAccountSessionAdapter(feed, on_generation_bump=on_generation_bump)
 
 
 def create_tradier_market_session_port(

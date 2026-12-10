@@ -14,6 +14,7 @@ Official Tradier authentication rules (`https://docs.tradier.com/`):
 from __future__ import annotations
 
 import base64
+import hmac
 import os
 import re
 from typing import Any
@@ -67,6 +68,7 @@ __all__ = [
     "normalize_bearer_token",
     "resolve_access_token_from_binding",
     "resolve_account_id_from_binding",
+    "verify_oauth_state",
 ]
 
 
@@ -135,6 +137,19 @@ def build_oauth_basic_headers(*, client_id: str, client_secret: str) -> dict[str
         "Authorization": f"Basic {encoded}",
         "Accept": "application/json",
     }
+
+
+def verify_oauth_state(expected_state: object, received_state: object) -> bool:
+    """Constant-time OAuth 2.0 `state` callback verification via `hmac.compare_digest`."""
+    if not isinstance(expected_state, str) or not isinstance(received_state, str):
+        return False
+    if _CONTROL_OR_SPACE_RE.search(expected_state) or _CONTROL_OR_SPACE_RE.search(received_state):
+        return False
+    exp_clean = expected_state.strip()
+    rec_clean = received_state.strip()
+    if not exp_clean or not rec_clean:
+        return False
+    return hmac.compare_digest(exp_clean.encode("utf-8"), rec_clean.encode("utf-8"))
 
 
 def extract_tradier_credentials(

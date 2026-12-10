@@ -25,6 +25,22 @@ from bt_api_base.error import ErrorTranslator, UnifiedError, UnifiedErrorCode
 from bt_api_base.exceptions import RequestFailedError
 
 _BEARER_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
+_REDACTED_KEY_NAMES: tuple[str, ...] = (
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "oauth_client_secret",
+    "bearer_token",
+    "api_key",
+    "api_secret",
+    "password",
+    "code",
+)
+_REDACTED_KEYS_EXPR = "|".join(_REDACTED_KEY_NAMES)
+_SECRET_QUERY_KV_RE = re.compile(rf"(?i)\b({_REDACTED_KEYS_EXPR})=([^&\s\"'<>]+)")
+_SECRET_JSON_KV_RE = re.compile(
+    rf'(?i)("(?:{_REDACTED_KEYS_EXPR})"\s*:\s*")([^"]+)(")'
+)
 
 __all__ = [
     "ClassifiedTradierError",
@@ -53,8 +69,10 @@ def redact_tradier_sensitive_data(
     text: str,
     binding: CredentialBinding | None = None,
 ) -> str:
-    """Scrub Bearer/Basic tokens and all bound secrets from error messages or response bodies."""
+    """Scrub Bearer/Basic tokens, query/form/JSON secret keys, and bound secrets from messages."""
     scrubbed = _BEARER_HEADER_RE.sub(r"\1 ***REDACTED***", str(text or ""))
+    scrubbed = _SECRET_QUERY_KV_RE.sub(r"\1=***REDACTED***", scrubbed)
+    scrubbed = _SECRET_JSON_KV_RE.sub(r"\1***REDACTED***\3", scrubbed)
     return redact_sensitive_text(scrubbed, binding)
 
 

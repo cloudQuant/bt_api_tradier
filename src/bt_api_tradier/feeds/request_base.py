@@ -595,6 +595,16 @@ class TradierRequestData(Feed, RestFeedMixin):
         client_secret: str | None = None,
     ) -> RequestData:
         """Call Partner OAuth `POST /oauth/accesstoken` using HTTP Basic credentials."""
+        if (
+            not isinstance(code, str)
+            or not code.strip()
+            or "\r" in code
+            or "\n" in code
+            or "\x00" in code
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in code.strip())
+        ):
+            raise ContractError("[TRADIER] OAuth authorization code must be a non-empty token")
+        clean_code = code.strip()
         cid = str(
             client_id or self._credential_binding.public_metadata.get("client_id") or ""
         ).strip()
@@ -607,7 +617,7 @@ class TradierRequestData(Feed, RestFeedMixin):
         basic_headers = build_oauth_basic_headers(client_id=cid, client_secret=csec)
         resp = self.request(
             "oauth_access_token",
-            body={"grant_type": "authorization_code", "code": str(code).strip()},
+            body={"grant_type": "authorization_code", "code": clean_code},
             headers=basic_headers,
             operation_kind="write",
             signed=False,
