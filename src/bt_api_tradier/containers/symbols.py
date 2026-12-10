@@ -120,7 +120,18 @@ class TradierSymbolData(SymbolData):
 
         self.quote_asset = "USD"
         self.fee_currency = "USD"
-        self.price_unit = 0.01
+        ref_px = (
+            opt_decimal_float(row.get("last"))
+            or opt_decimal_float(row.get("bid"))
+            or opt_decimal_float(row.get("ask"))
+            or opt_decimal_float(row.get("close"))
+            or opt_decimal_float(row.get("prevclose"))
+        )
+        # SEC Rule 612: sub-$1.00 US NMS equities allow $0.0001 sub-penny tick increments
+        if not is_opt and ref_px is not None and 0.0 < ref_px < 1.0:
+            self.price_unit = 0.0001
+        else:
+            self.price_unit = 0.01
         self.qty_unit = 1.0
         self.min_qty = 1.0
         self.order_types = ("MARKET", "LIMIT", "STOP_MARKET", "STOP_LIMIT")

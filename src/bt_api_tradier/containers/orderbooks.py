@@ -85,6 +85,21 @@ class TradierOrderBookData(OrderBookData):
         self.ask_price_list = [float(px) for px, _ in self._decimal_asks]
         self.ask_volume_list = [float(sz) for _, sz in self._decimal_asks]
         self.ask_trade_nums = [1 for _ in self._decimal_asks]
+        self.all_data = {
+            "exchange_name": self.exchange_name,
+            "symbol_name": self.symbol_name,
+            "asset_type": self.asset_type,
+            "order_book_symbol_name": self.order_book_symbol_name,
+            "local_update_time": self.local_update_time,
+            "server_time": self.server_time,
+            "bid_price_list": list(self.bid_price_list),
+            "ask_price_list": list(self.ask_price_list),
+            "bid_volume_list": list(self.bid_volume_list),
+            "ask_volume_list": list(self.ask_volume_list),
+            "bid_trade_nums": list(self.bid_trade_nums),
+            "ask_trade_nums": list(self.ask_trade_nums),
+            "book_depth_level": self.book_depth_level,
+        }
         self.has_been_init_data = True
         return self
 
@@ -96,7 +111,51 @@ class TradierOrderBookData(OrderBookData):
             self.init_data()
         return self._decimal_bids, self._decimal_asks
 
+    def get_bid_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_price_list) if self.bid_price_list is not None else None
+
+    def get_ask_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_price_list) if self.ask_price_list is not None else None
+
+    def get_bid_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_volume_list) if self.bid_volume_list is not None else None
+
+    def get_ask_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_volume_list) if self.ask_volume_list is not None else None
+
+    def get_bid_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_trade_nums) if self.bid_trade_nums is not None else None
+
+    def get_ask_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_trade_nums) if self.ask_trade_nums is not None else None
+
     def get_all_data(self) -> dict[str, Any]:
-        data = dict(super().get_all_data())
-        data["book_depth_level"] = self.book_depth_level
-        return data
+        if not self.has_been_init_data:
+            self.init_data()
+        return {
+            "exchange_name": self.exchange_name,
+            "symbol_name": self.symbol_name,
+            "asset_type": self.asset_type,
+            "order_book_symbol_name": self.order_book_symbol_name,
+            "local_update_time": self.local_update_time,
+            "server_time": self.server_time,
+            "bid_price_list": self.get_bid_price_list(),
+            "ask_price_list": self.get_ask_price_list(),
+            "bid_volume_list": self.get_bid_volume_list(),
+            "ask_volume_list": self.get_ask_volume_list(),
+            "bid_trade_nums": self.get_bid_trade_nums(),
+            "ask_trade_nums": self.get_ask_trade_nums(),
+            "book_depth_level": self.book_depth_level,
+        }

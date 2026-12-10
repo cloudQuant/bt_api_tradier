@@ -946,3 +946,85 @@ def test_bhs_07_stable_fill_cursor_multipage_pagination_position_marks_and_cache
                     asks=((Decimal("225.50"), Decimal("100")),),
                 )
             )
+
+
+def test_bhs_08_frozen_orderbook_list_getters_subpenny_tick_order_legs_and_calendar_close() -> None:
+    from datetime import UTC, date, datetime
+
+    from bt_api_tradier.containers import (
+        TradierOrderBookData,
+        TradierOrderData,
+        TradierPositionData,
+        TradierSymbolData,
+    )
+    from bt_api_tradier.typed_ports import TradierTradingCalendarAdapter
+    from tests.conftest import load_golden, load_golden_text
+
+    # 1. `TradierOrderBookData`: getters & `get_all_data()` return `list` BOTH before AND after
+    # `freeze()` (even when `get_all_data()` is called for the first time AFTER `freeze()`!)
+    ob = TradierOrderBookData(load_golden_text("quotes.json"), "AAPL", "STK", False).init_data()
+    ob.freeze()
+    assert isinstance(ob.get_bid_price_list(), list)
+    assert isinstance(ob.get_ask_price_list(), list)
+    assert isinstance(ob.get_bid_volume_list(), list)
+    assert isinstance(ob.get_ask_volume_list(), list)
+    assert isinstance(ob.get_bid_trade_nums(), list)
+    assert isinstance(ob.get_ask_trade_nums(), list)
+    ob_dict = ob.get_all_data()
+    assert isinstance(ob_dict["bid_price_list"], list)
+    assert ob_dict["bid_price_list"] == [pytest.approx(225.40)]
+
+    # 2. Sub-$1.00 SEC Rule 612 `0.0001` tick on `TradierSymbolData`
+    sub_sym = TradierSymbolData(
+        {"symbol": "PENNY", "type": "stock", "last": 0.4521}, True
+    ).init_data()
+    assert sub_sym.price_unit == pytest.approx(0.0001)
+    assert sub_sym.get_all_data()["price_tick"] == pytest.approx(0.0001)
+
+    # 3. `TradierOrderData.get_legs()` returns a defensive copy even when frozen
+    ml = TradierOrderData(
+        load_golden("order_actions.json")["multileg_order"], "AAPL", "OPT", True
+    ).init_data()
+    ml.freeze()
+    legs = ml.get_legs()
+    assert len(legs) == 2
+    legs[0]["side"] = "mutated"
+    assert ml.get_legs()[0]["side"] != "mutated"
+
+    # 4. `TradierPositionData` computes `mark_price` & `position_unrealized_pnl` when quote present
+    pos = TradierPositionData(
+        {
+            "positions": {
+                "position": {
+                    "id": 99,
+                    "symbol": "AAPL",
+                    "quantity": 10.0,
+                    "cost_basis": 2000.0,
+                    "mark_price": 225.0,
+                }
+            }
+        },
+        "AAPL",
+        "STK",
+        True,
+    ).init_data()
+    assert pos.get_mark_price() == pytest.approx(225.0)
+    assert pos.get_position_unrealized_pnl() == pytest.approx(250.0)
+
+    # 5. `TradierTradingCalendarAdapter`: bounded LRU + 13:00 ET early-close rollover on 2026-12-24
+    feed = build_mock_feed(market_type="STK", environment="sandbox")
+    try:
+        cal = TradierTradingCalendarAdapter(feed, max_cached_months=4)
+        # 2026-12-24 17:30 UTC == 12:30 EST (before 13:00 early close -> 2026-12-24)
+        assert cal.resolve_trading_day(
+            "XNYS", datetime(2026, 12, 24, 17, 30, tzinfo=UTC)
+        ) == date(2026, 12, 24)
+        # 2026-12-24 18:15 UTC == 13:15 EST (after 13:00 early close -> rolls to 2026-12-28!)
+        assert cal.resolve_trading_day(
+            "XNYS", datetime(2026, 12, 24, 18, 15, tzinfo=UTC)
+        ) == date(2026, 12, 28)
+        for m in range(1, 8):
+            cal._load_month(2026, m)
+        assert len(cal._month_cache) <= 4
+    finally:
+        feed.disconnect()

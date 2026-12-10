@@ -185,6 +185,12 @@ class TradierOrderData(OrderData):
         self.has_been_init_data = True
         return self
 
+    def get_legs(self) -> list[dict[str, Any]]:
+        """Return a defensive copy of multi-leg / combo / conditional order legs."""
+        if not self.has_been_init_data:
+            self.init_data()
+        return [dict(item) for item in self.legs]
+
     def get_all_data(self) -> dict[str, Any]:
         data = dict(super().get_all_data())
         data["order_class"] = self.order_class

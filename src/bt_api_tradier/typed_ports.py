@@ -258,38 +258,66 @@ class TradierOrderPositionEvidenceAdapter(OrderPositionEvidencePort):
 
 
 class TradierTradingCalendarAdapter(TradingCalendarPort):
-    """US Equity & Options trading calendar port backed by `GET /v1/markets/calendar`."""
+    """Thread-safe US Equity & Options trading calendar port (`GET /v1/markets/calendar`)."""
 
-    def __init__(self, feed: TradierRequestData) -> None:
+    def __init__(
+        self,
+        feed: TradierRequestData,
+        *,
+        max_cached_months: int = 64,
+    ) -> None:
         self._feed = feed
-        self._month_cache: dict[tuple[int, int], dict[date, str]] = {}
+        self._lock = threading.RLock()
+        self._max_cached_months = max(4, int(max_cached_months))
+        self._month_cache: dict[tuple[int, int], dict[date, tuple[str, tuple[int, int]]]] = {}
 
-    def _load_month(self, year: int, month: int) -> dict[date, str]:
+    @staticmethod
+    def _parse_close_hhmm(row: Mapping[str, Any]) -> tuple[int, int]:
+        open_obj = row.get("open")
+        if isinstance(open_obj, Mapping):
+            end_str = str(open_obj.get("end") or "").strip()
+            if ":" in end_str:
+                parts = end_str.split(":", 1)
+                if parts[0].isdigit() and parts[1][:2].isdigit():
+                    return int(parts[0]), int(parts[1][:2])
+        return 16, 0
+
+    def _load_month(self, year: int, month: int) -> dict[date, tuple[str, tuple[int, int]]]:
         key = (year, month)
-        if key in self._month_cache:
-            return self._month_cache[key]
+        with self._lock:
+            cached = self._month_cache.get(key)
+            if cached is not None:
+                self._month_cache.pop(key)
+                self._month_cache[key] = cached
+                return cached
+
         raw = self._feed.get_market_calendar(month=month, year=year).get_input_data()
         cal = raw.get("calendar") if isinstance(raw, Mapping) else None
         days_wrap = cal.get("days") if isinstance(cal, Mapping) else None
         rows = unwrap_tradier_items({"days": days_wrap}, outer_key="days", inner_key="day")
-        mapping: dict[date, str] = {}
+        mapping: dict[date, tuple[str, tuple[int, int]]] = {}
         for row in rows:
             d_str = str(row.get("date") or "").strip()
             status = str(row.get("status") or "").strip().lower()
             if d_str:
                 try:
-                    mapping[date.fromisoformat(d_str)] = status
+                    mapping[date.fromisoformat(d_str)] = (status, self._parse_close_hhmm(row))
                 except ValueError:
                     continue
         if mapping:
-            self._month_cache[key] = mapping
+            with self._lock:
+                self._month_cache.pop(key, None)
+                self._month_cache[key] = mapping
+                while len(self._month_cache) > self._max_cached_months:
+                    oldest_key = next(iter(self._month_cache))
+                    self._month_cache.pop(oldest_key, None)
         return mapping
 
     def is_trading_day(self, calendar_code: str, day: date) -> bool:
         del calendar_code
         month_map = self._load_month(day.year, day.month)
         if day in month_map:
-            return month_map[day] == "open"
+            return month_map[day][0] == "open"
         return day.weekday() < 5
 
     def next_trading_day(self, calendar_code: str, day: date) -> date:
@@ -315,7 +343,13 @@ class TradierTradingCalendarAdapter(TradingCalendarPort):
             else timestamp_utc.replace(tzinfo=ZoneInfo("UTC")).astimezone(_NY_TZ)
         )
         d = ts.date()
-        if self.is_trading_day(calendar_code, d):
+        month_map = self._load_month(d.year, d.month)
+        if d in month_map:
+            status, close_hhmm = month_map[d]
+            if status == "open" and (ts.hour, ts.minute) < close_hhmm:
+                return d
+            return self.next_trading_day(calendar_code, d)
+        if d.weekday() < 5 and (ts.hour, ts.minute) < (16, 0):
             return d
         return self.next_trading_day(calendar_code, d)
 

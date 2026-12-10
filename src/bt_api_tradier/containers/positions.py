@@ -127,6 +127,19 @@ class TradierPositionData(PositionData):
             symbol=sym,
         )
         self.avg_price = float(avg_px)
+        raw_mk = (
+            row.get("mark_price")
+            if row.get("mark_price") is not None
+            else (row.get("last") if row.get("last") is not None else row.get("close"))
+        )
+        if raw_mk is not None and str(raw_mk).strip() not in {"", "null", "None"}:
+            mk_dec = to_decimal(raw_mk, "0")
+            if mk_dec > Decimal("0") and qty != Decimal("0"):
+                self.mark_price = float(mk_dec)
+                mult = Decimal("100") if is_occ_option_symbol(sym) else Decimal("1")
+                diff = (mk_dec - avg_px) if qty > Decimal("0") else (avg_px - mk_dec)
+                self.position_unrealized_pnl = float(diff * abs(qty) * mult)
+
         self.date_acquired = str(row.get("date_acquired") or "").strip() or None
         self.server_time = parse_epoch_seconds(self.date_acquired)
         self.has_been_init_data = True
