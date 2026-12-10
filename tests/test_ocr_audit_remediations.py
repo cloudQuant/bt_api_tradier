@@ -340,3 +340,193 @@ def test_ocr_02_positive_finite_price_stop_validation_and_occ_strike_guards() ->
         assert p_neg.error_code == "INVALID_ORDER_PRICE"
         assert pdrv.fetch_balances("VA00001234")[0].locked == Decimal("2000.00")
 
+
+def test_ocr_03_terminal_order_amend_cancel_guard_and_duplicate_active_coid_rejection() -> None:
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_tradier.direct_write_provider import TradierDirectWriteProvider
+    from tests.conftest import build_mock_feed
+
+    # 1. Remote `TradierDirectWriteProvider`:
+    #    - Amending or canceling a `FILLED` order (`9100003`, MSFT) rejects pre-wire with
+    #      `ORDER_ALREADY_FILLED` and zero PUT/DELETE transmissions (never regressing to CANCELED!)
+    #    - Duplicate active `client_order_id` rejects pre-wire with `DUPLICATE_CLIENT_ORDER_ID`
+    recorded: list[httpx.Request] = []
+    feed = build_mock_feed(market_type="STK", recorded_requests=recorded)
+    writer = TradierDirectWriteProvider(feed, route="TRADIER___STK")
+    try:
+        def _wg(intent_id: str, coid: str | None = None) -> WriteAdmissionGrant:
+            nat = writer.reserve_native_identity(account_id="VA00001234", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=intent_id,
+                route="TRADIER___STK",
+                session_generation=writer.current_session_generation(),
+                native_identity=nat,
+            )
+
+        amend_filled = writer.send_single_write(
+            _wg("ocr03-amend-filled"),
+            "amend_order",
+            AmendOrderRequest(symbol="MSFT", order_id="9100003", new_price=Decimal("430.00")),
+        )
+        assert amend_filled.status == WriteStatus.DEFINITE_REJECT
+        assert amend_filled.error_code == "ORDER_ALREADY_FILLED"
+
+        cancel_filled = writer.send_single_write(
+            _wg("ocr03-cancel-filled"),
+            "cancel_order",
+            CancelOrderRequest(symbol="MSFT", order_id="9100003"),
+        )
+        assert cancel_filled.status == WriteStatus.DEFINITE_REJECT
+        assert cancel_filled.error_code == "ORDER_ALREADY_FILLED"
+        assert [r for r in recorded if r.method in {"PUT", "DELETE"}] == []
+
+        first_place = writer.send_single_write(
+            _wg("ocr03-place-1", coid="DUP-COID-01"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("220.00"),
+                client_order_id="DUP-COID-01",
+            ),
+        )
+        assert first_place.status == WriteStatus.SENT
+
+        dup_place = writer.send_single_write(
+            _wg("ocr03-place-2", coid="DUP-COID-01"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("221.00"),
+                client_order_id="DUP-COID-01",
+            ),
+        )
+        assert dup_place.status == WriteStatus.DEFINITE_REJECT
+        assert dup_place.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+
+        # Canceling the active order transitions it to CANCELED, and a second cancel rejects
+        # `ORDER_ALREADY_CANCELED` without another DELETE wire call!
+        ok_cancel = writer.send_single_write(
+            _wg("ocr03-cancel-1"),
+            "cancel_order",
+            CancelOrderRequest(symbol="AAPL", client_order_id="DUP-COID-01"),
+        )
+        assert ok_cancel.status == WriteStatus.SENT
+        del_count = len([r for r in recorded if r.method == "DELETE"])
+        assert del_count == 1
+
+        dup_cancel = writer.send_single_write(
+            _wg("ocr03-cancel-2"),
+            "cancel_order",
+            CancelOrderRequest(symbol="AAPL", client_order_id="DUP-COID-01"),
+        )
+        assert dup_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert dup_cancel.error_code == "ORDER_ALREADY_CANCELED"
+        assert len([r for r in recorded if r.method == "DELETE"]) == 1
+    finally:
+        feed.disconnect()
+
+    # 2. `local_paper`: duplicate active `client_order_id` rejected & `EXPIRED`/`REJECTED` orders
+    #    protected from `_paper_cancel_order` status overwrite
+    @dataclass
+    class _PCfg:
+        account_id: str = "VA00001234"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(default_factory=lambda: {"initial_equity_usd": "20000"})
+
+    manifest = build_manifest()
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___STK"],
+        route_config=_PCfg(),
+    ) as pdrv:
+        def _pg(intent_id: str, coid: str | None = None) -> WriteAdmissionGrant:
+            nat = pdrv.reserve_native_identity(account_id="VA00001234", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=intent_id,
+                route="TRADIER___STK",
+                session_generation=pdrv.current_session_generation(),
+                native_identity=nat,
+            )
+
+        p1 = pdrv.send_single_write(
+            _pg("ocr03-p1", coid="P-DUP-1"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("200.00"),
+                client_order_id="P-DUP-1",
+            ),
+        )
+        assert p1.status == WriteStatus.SENT
+        assert p1.order is not None
+
+        p2 = pdrv.send_single_write(
+            _pg("ocr03-p2", coid="P-DUP-1"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("201.00"),
+                client_order_id="P-DUP-1",
+            ),
+        )
+        assert p2.status == WriteStatus.DEFINITE_REJECT
+        assert p2.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+        found_p = pdrv.get_order("VA00001234", "AAPL", client_order_id="P-DUP-1")
+        assert found_p is not None and found_p.order_id == p1.order.order_id
+
+        # Seed an EXPIRED paper order and confirm `_paper_cancel_order` rejects without mutating it
+        expired_snap = OrderSnapshot(
+            route="TRADIER___STK",
+            account_id="VA00001234",
+            symbol="AAPL",
+            order_id="PAPER-EXPIRED-1",
+            client_order_id="P-EXP-1",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            status=OrderLifecycleStatus.EXPIRED,
+            quantity=Decimal("10"),
+            filled_quantity=Decimal("0"),
+            quantity_unit="shares",
+            price=Decimal("190.00"),
+            updated_at_utc=datetime.now(UTC),
+        )
+        pdrv._paper_orders["PAPER-EXPIRED-1"] = expired_snap
+        exp_cancel = pdrv.send_single_write(
+            _pg("ocr03-p-exp-cancel"),
+            "cancel_order",
+            CancelOrderRequest(symbol="AAPL", order_id="PAPER-EXPIRED-1"),
+        )
+        assert exp_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert exp_cancel.error_code == "ORDER_NOT_MODIFIABLE"
+        assert pdrv._paper_orders["PAPER-EXPIRED-1"].status == OrderLifecycleStatus.EXPIRED
+
+

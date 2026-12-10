@@ -97,6 +97,16 @@ _ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     }
 )
 
+
+def _terminal_order_rejection_code(status: OrderLifecycleStatus) -> str | None:
+    if status == OrderLifecycleStatus.FILLED:
+        return "ORDER_ALREADY_FILLED"
+    if status == OrderLifecycleStatus.CANCELED:
+        return "ORDER_ALREADY_CANCELED"
+    if status in {OrderLifecycleStatus.REJECTED, OrderLifecycleStatus.EXPIRED}:
+        return "ORDER_NOT_MODIFIABLE"
+    return None
+
 _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
     {
         "place_equity_order",
@@ -785,6 +795,21 @@ class TradierDirectWriteProvider:
         ) as exc:
             return self._reject(grant, native_id, "INVALID_ORDER_PARAMETER", exc)
 
+        existing_active = self.lookup_tracked_order(
+            client_order_id=coid, account_id=native_id.account_id
+        )
+        if existing_active is None and tag_str and tag_str != coid:
+            existing_active = self.lookup_tracked_order(
+                client_order_id=tag_str, account_id=native_id.account_id
+            )
+        if existing_active is not None and existing_active.status in _ACTIVE_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "DUPLICATE_CLIENT_ORDER_ID",
+                f"Active order {existing_active.order_id} already uses client_order_id {coid!r}",
+            )
+
         stop_px = request.stop_price
         if stop_px is None and ext.get("stop_price") is not None:
             stop_px = to_decimal(ext.get("stop_price"), "0")
@@ -982,6 +1007,15 @@ class TradierDirectWriteProvider:
                 "ORDER_SYMBOL_MISMATCH",
                 f"Amend symbol {canon_sym!r} != order symbol {prior.symbol!r}",
             )
+        if prior is not None:
+            term_code = _terminal_order_rejection_code(prior.status)
+            if term_code is not None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    term_code,
+                    f"Order {target_oid} is already {prior.status.value} and cannot be modified",
+                )
 
         # Official Tradier Change Order (`PUT /accounts/{id}/orders/{order_id}`) forbids
         # modifying `quantity` ("quantity: No — cancel and place a new order instead").
@@ -1200,22 +1234,65 @@ class TradierDirectWriteProvider:
                 "Tradier cancel_order requires order_id (or tracked client_order_id)",
             )
 
+        cancel_canon: str | None = None
+        if request.symbol and request.symbol.strip():
+            try:
+                cancel_canon = self._codec.to_canonical_symbol(request.symbol)
+            except ContractError as exc:
+                return self._reject(grant, native_id, "INVALID_SYMBOL", exc)
+
         prior = self.lookup_tracked_order(
             order_id=target_oid,
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
+        if prior is None and cancel_canon is not None:
             try:
-                cancel_canon = self._codec.to_canonical_symbol(request.symbol)
-            except ContractError as exc:
-                return self._reject(grant, native_id, "INVALID_SYMBOL", exc)
-            if cancel_canon != prior.symbol:
+                q_resp = self._feed.query_order(
+                    cancel_canon, target_oid, account_id=wire_acct, include_tags=True
+                )
+                q_raw = q_resp.get_input_data()
+                if isinstance(q_raw, Mapping) and is_tradier_payload_error(q_raw):
+                    q_err = classify_tradier_error(q_raw, binding=self._feed.credential_binding)
+                    if q_err is not None and q_err.code == "ORDER_NOT_FOUND":
+                        return self._reject(grant, native_id, "ORDER_NOT_FOUND", q_err.message)
+                elif isinstance(q_raw, Mapping) and extract_tradier_order_rows(q_raw):
+                    eff_u: QuantityUnit = (
+                        "contracts" if self._market_type == "OPT" else "shares"
+                    )
+                    prior = project_tradier_order_snapshot(
+                        q_raw,
+                        route=self.route,
+                        account_id=native_id.account_id,
+                        codec=self._codec,
+                        symbol_fallback=cancel_canon,
+                        fallback_order_id=target_oid,
+                        fallback_quantity_unit=eff_u,
+                    )
+            except RequestFailedError as q_exc:
+                q_extracted = extract_tradier_error_from_exception(
+                    q_exc, binding=self._feed.credential_binding
+                )
+                if q_extracted is not None and q_extracted.code == "ORDER_NOT_FOUND":
+                    return self._reject(grant, native_id, "ORDER_NOT_FOUND", q_extracted.message)
+            except Exception:
+                prior = None
+
+        if prior is not None and cancel_canon is not None and cancel_canon != prior.symbol:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+            )
+        if prior is not None:
+            term_code = _terminal_order_rejection_code(prior.status)
+            if term_code is not None:
                 return self._reject(
                     grant,
                     native_id,
-                    "ORDER_SYMBOL_MISMATCH",
-                    f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+                    term_code,
+                    f"Order {target_oid} is already {prior.status.value}",
                 )
 
         with self._feed.track_wire_entry() as wire_state:

@@ -584,6 +584,20 @@ class TradierPaperExecutionMixin:
             )
 
         with self._lock:
+            dup_oid = self._paper_order_id_by_coid.get((native_id.account_id, coid))
+            if dup_oid is not None:
+                dup_ord = self._paper_orders.get(dup_oid)
+                if dup_ord is not None and dup_ord.status in ACTIVE_PAPER_STATUSES:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="DUPLICATE_CLIENT_ORDER_ID",
+                        error_message=(
+                            f"Active paper order {dup_oid} already uses client_order_id {coid!r}"
+                        ),
+                    )
             eff_qty = Decimal(qty_int)
             eff_unit: QuantityUnit = "contracts" if self._market_type == "OPT" else "shares"
             mult = (
@@ -1062,6 +1076,15 @@ class TradierPaperExecutionMixin:
                     native_identity=native_id,
                     error_code="ORDER_ALREADY_FILLED",
                     error_message="Order is already filled",
+                )
+            if existing.status not in ACTIVE_PAPER_STATUSES:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="ORDER_NOT_MODIFIABLE",
+                    error_message=f"Order is already {existing.status.value}",
                 )
 
             self._release_paper_order_lock_locked(existing.order_id)
