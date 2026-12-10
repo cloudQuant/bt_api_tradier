@@ -530,3 +530,30 @@ def test_ocr_03_terminal_order_amend_cancel_guard_and_duplicate_active_coid_reje
         assert pdrv._paper_orders["PAPER-EXPIRED-1"].status == OrderLifecycleStatus.EXPIRED
 
 
+def test_ocr_04_release_workflow_permissions_quality_gate_and_artifact_handoff() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    rel_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    # 1. Top-level least-privilege permission & credential hygiene
+    assert "permissions:\n  contents: read" in rel_text
+    assert "persist-credentials: false" in rel_text
+
+    # 2. Pre-release quality gate runs ruff, mypy, pytest, and single build
+    assert "verify-and-build:" in rel_text
+    assert "ruff check src tests" in rel_text
+    assert "mypy --config-file pyproject.toml src/bt_api_tradier tests" in rel_text
+    assert "pytest -W error::ResourceWarning tests" in rel_text
+    assert rel_text.count("python -m build") == 1
+    assert "actions/upload-artifact@v4" in rel_text
+
+    # 3. `pypi-publish` uses `download-artifact@v4` and NEVER runs `actions/checkout` under
+    #    `id-token: write` without `contents: read` (which previously caused HTTP 403!)
+    pypi_section = rel_text.split("pypi-publish:", 1)[1]
+    assert "id-token: write" in pypi_section
+    assert "actions/download-artifact@v4" in pypi_section
+    assert "actions/checkout" not in pypi_section
+
+
+
