@@ -702,5 +702,78 @@ def test_ocr_05_lru_tag_eviction_cleanup_and_bounded_driver_paper_caches() -> No
         assert len(pdrv._paper_fills) == 10
 
 
+def test_ocr_06_ws_frame_caps_utf8_guard_cross_route_attribution_unsubscribe_and_ctx() -> None:
+    import json
+
+    import pytest
+    from bt_api_base.contracts.errors import MalformedPayloadError
+
+    from bt_api_tradier.websocket import TradierMarketStream, split_newline_json_frames
+
+    # 1. Invalid UTF-8 bytes and oversized frames raise `MalformedPayloadError`
+    with pytest.raises(MalformedPayloadError, match="Invalid UTF-8"):
+        split_newline_json_frames(b"\xff\xfe\xfd")
+    with pytest.raises(MalformedPayloadError, match="exceeds 64 bytes"):
+        split_newline_json_frames('{"symbol": "' + ("A" * 128) + '"}', max_frame_bytes=64)
+
+    # 2. `TradierMarketStream` context manager + dynamic `unsubscribe` resending live symbol list
+    sent_payloads: list[str] = []
+    closed_flags: list[bool] = []
+
+    class _Conn:
+        def send(self, text: str) -> None:
+            sent_payloads.append(text)
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    with TradierMarketStream(
+        route="TRADIER___STK",
+        environment="live",
+        session_id="mkt-ocr06",
+        ws_connector=lambda _u: _Conn(),
+    ) as mkt_ws:
+        mkt_ws.start()
+        mkt_ws.subscribe(["AAPL", "SPY", "BRK/B"])
+        assert json.loads(sent_payloads[-1])["symbols"] == ["AAPL", "SPY", "BRK.B"]
+        removed = mkt_ws.unsubscribe(["SPY"])
+        assert removed == ("SPY",)
+        assert json.loads(sent_payloads[-1])["symbols"] == ["AAPL", "BRK.B"]
+    assert closed_flags == [True]
+
+    # 3. `TradierAccountStream` context manager + cross-route equity/option attribution & padded OCC
+    with TradierAccountStream(
+        route="TRADIER___OPT",
+        account_id="VA00001234",
+        environment="live",
+        session_id="acct-ocr06",
+        ws_connector=lambda _u: _Conn(),
+    ) as acct_ws:
+        acct_ws.start()
+        eq_evs = acct_ws.ingest_raw_frame(
+            '{"event":"order","id":801,"symbol":"BRK/B","option_symbol":"null",'
+            '"side":"buy","quantity":5,"status":"open"}'
+        )
+        assert len(eq_evs) == 1
+        eq_snap = eq_evs[0].payload
+        assert isinstance(eq_snap, OrderSnapshot)
+        assert eq_snap.route == "TRADIER___STK"
+        assert eq_snap.symbol == "BRK.B"
+        assert eq_snap.quantity_unit == "shares"
+
+        opt_evs = acct_ws.ingest_raw_frame(
+            '{"event":"order","id":802,"symbol":"AAPL","option_symbol":"AAPL  261218C00200000",'
+            '"side":"buy_to_open","quantity":2,"status":"open"}'
+        )
+        assert len(opt_evs) == 1
+        opt_snap = opt_evs[0].payload
+        assert isinstance(opt_snap, OrderSnapshot)
+        assert opt_snap.route == "TRADIER___OPT"
+        assert opt_snap.symbol == "AAPL261218C00200000"
+        assert opt_snap.quantity_unit == "contracts"
+    assert len(closed_flags) == 2
+
+
+
 
 

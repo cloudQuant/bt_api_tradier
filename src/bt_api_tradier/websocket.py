@@ -33,7 +33,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Self
 
 from bt_api_base.adapter.streaming import UnifiedWsStream
 from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope
@@ -91,7 +91,10 @@ _WS_ORDER_STATUS_MAP: dict[str, OrderLifecycleStatus] = {
     "error": OrderLifecycleStatus.REJECTED,
 }
 
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+
 __all__ = [
+    "MAX_WS_FRAME_BYTES",
     "TradierAccountStream",
     "TradierMarketStream",
     "build_account_ws_subscription_payload",
@@ -208,9 +211,29 @@ def build_account_ws_subscription_payload(
     return payload
 
 
-def split_newline_json_frames(raw_frame: str | bytes) -> tuple[Mapping[str, Any], ...]:
+def split_newline_json_frames(
+    raw_frame: str | bytes,
+    *,
+    max_frame_bytes: int = MAX_WS_FRAME_BYTES,
+) -> tuple[Mapping[str, Any], ...]:
     """Decode single or newline-separated (`linebreak=true`) Tradier JSON stream frames."""
-    text = raw_frame.decode("utf-8") if isinstance(raw_frame, bytes) else str(raw_frame)
+    if isinstance(raw_frame, bytes):
+        if len(raw_frame) > max_frame_bytes:
+            raise MalformedPayloadError(
+                f"[TRADIER] Stream frame size {len(raw_frame)} exceeds {max_frame_bytes} bytes"
+            )
+        try:
+            text = raw_frame.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MalformedPayloadError(
+                f"[TRADIER] Invalid UTF-8 bytes on Tradier stream: {exc}"
+            ) from exc
+    else:
+        text = str(raw_frame)
+        if len(text.encode("utf-8")) > max_frame_bytes:
+            raise MalformedPayloadError(
+                f"[TRADIER] Stream frame exceeds {max_frame_bytes} bytes"
+            )
     stripped = text.strip()
     if not stripped:
         return ()
@@ -384,6 +407,16 @@ class TradierMarketStream(MarketStreamPort):
         ):
             thread.join(timeout=2.0)
 
+    def close(self) -> None:
+        self.stop()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.stop()
+
     def _send_subscription_locked(self) -> dict[str, Any]:
         if not self._session_id:
             self.ensure_session(force_new=False)
@@ -421,6 +454,30 @@ class TradierMarketStream(MarketStreamPort):
             if self._symbols and (self._session_id is not None or self._feed is not None):
                 self._send_subscription_locked()
             return tracked
+
+    def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
+        """Remove subscribed symbols and resend live subscription list when symbols remain."""
+        self._require_live_streaming()
+        removed: list[str] = []
+        with self._state_lock:
+            for topic in topics:
+                raw = str(topic or "").strip()
+                if not raw:
+                    continue
+                sym_part = raw.split(":", 1)[-1] if ":" in raw else raw
+                canon = self._codec.to_canonical_symbol(sym_part)
+                if canon in self._symbols:
+                    self._symbols.remove(canon)
+                    self._last_state_by_symbol.pop(canon, None)
+                    removed.append(canon)
+            if (
+                removed
+                and self._symbols
+                and self._ws_conn is not None
+                and (self._session_id is not None or self._feed is not None)
+            ):
+                self._send_subscription_locked()
+        return tuple(removed)
 
     def ingest_raw_frame(self, raw_frame: str | bytes) -> tuple[StreamEventEnvelope, ...]:
         """Decode single/newline-delimited Tradier Market WS frames into `StreamEventEnvelope`s."""
@@ -555,6 +612,8 @@ class TradierAccountStream:
         if not self.account_id:
             raise ContractError("[TRADIER] TradierAccountStream requires non-empty account_id")
         self._market_type = "OPT" if self.route.endswith("___OPT") else "STK"
+        self._stk_codec = TradierSymbolCodec("STK")
+        self._opt_codec = TradierSymbolCodec("OPT")
         self._feed = feed
         self._environment: TradierEnvironment = (
             feed.environment if feed is not None else parse_tradier_environment(environment)
@@ -689,6 +748,16 @@ class TradierAccountStream:
         ):
             thread.join(timeout=2.0)
 
+    def close(self) -> None:
+        self.stop()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.stop()
+
     def trigger_reconnect(
         self, *, reason: str = "disconnect", rotate_session: bool = False
     ) -> bool:
@@ -744,6 +813,15 @@ class TradierAccountStream:
             if not sym:
                 continue
             is_opt = is_occ_option_symbol(sym)
+            try:
+                canon_sym = (
+                    self._opt_codec.to_canonical_symbol(sym)
+                    if is_opt
+                    else self._stk_codec.to_canonical_symbol(sym)
+                )
+            except ContractError:
+                continue
+            eff_route = "TRADIER___OPT" if is_opt else "TRADIER___STK"
             q_unit: QuantityUnit = "contracts" if is_opt else "shares"
 
             raw_side = clean_tradier_str(msg.get("side"), lower=True) or "buy"
@@ -785,9 +863,9 @@ class TradierAccountStream:
                 )
             )
             order_snap = OrderSnapshot(
-                route="TRADIER___OPT" if is_opt else self.route,
+                route=eff_route,
                 account_id=acct,
-                symbol=sym,
+                symbol=canon_sym,
                 order_id=oid,
                 client_order_id=coid,
                 side=side,
