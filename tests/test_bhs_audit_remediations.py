@@ -701,3 +701,248 @@ def test_bhs_06_ws_mark_reconciled_reader_loop_timesale_cancel_and_bbo_reset() -
         assert acct_stream.is_healthy is True
     finally:
         acct_stream.stop()
+
+
+def test_bhs_07_stable_fill_cursor_multipage_pagination_position_marks_and_cache_keys() -> None:
+    import queue
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import BarSnapshot, OrderBookSnapshot
+
+    from bt_api_tradier.feeds.stock import TradierRequestDataStock
+    from bt_api_tradier.live_route_driver import TradierLiveRouteDriver
+    from bt_api_tradier.manifest import build_manifest
+
+    @dataclass
+    class _Cfg:
+        account_id: str = "VA00001234"
+        environment: str = "sandbox"
+        write_enabled: bool = False
+        options: dict[str, str] = field(default_factory=dict)
+
+    # 1. Dynamic newest-first `/history` prepending + 2-page `/orders` & `/history` + quotes marks
+    history_events: list[dict[str, object]] = [
+        {
+            "amount": -2245.0,
+            "date": "2026-12-09T14:40:01.000Z",
+            "type": "trade",
+            "trade": {
+                "commission": 0.0,
+                "description": "APPLE INC",
+                "price": 224.50,
+                "quantity": 10.0,
+                "symbol": "AAPL",
+                "trade_type": "equity",
+            },
+        },
+        {
+            "amount": -4280.0,
+            "date": "2026-12-09T14:30:00.000Z",
+            "type": "trade",
+            "trade": {
+                "commission": 0.0,
+                "description": "MICROSOFT CORP",
+                "price": 428.00,
+                "quantity": 10.0,
+                "symbol": "MSFT",
+                "trade_type": "equity",
+            },
+        },
+    ]
+
+    def _paginated_handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        page = int(req.url.params.get("page", "1"))
+        if path.endswith("/history"):
+            chunk = history_events[(page - 1) * 2 : page * 2]
+            return httpx.Response(200, json={"history": {"event": chunk} if chunk else "null"})
+        if path.endswith("/orders"):
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "orders": {
+                            "order": [
+                                {
+                                    "id": 8001,
+                                    "type": "limit",
+                                    "symbol": "AAPL",
+                                    "side": "buy",
+                                    "quantity": 5.0,
+                                    "status": "open",
+                                    "duration": "day",
+                                    "price": 220.0,
+                                    "class": "equity",
+                                    "tag": "TAG-P1-1",
+                                },
+                                {
+                                    "id": 8002,
+                                    "type": "limit",
+                                    "symbol": "MSFT",
+                                    "side": "buy",
+                                    "quantity": 5.0,
+                                    "status": "open",
+                                    "duration": "day",
+                                    "price": 420.0,
+                                    "class": "equity",
+                                    "tag": "TAG-P1-2",
+                                },
+                            ]
+                        }
+                    },
+                )
+            if page == 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "orders": {
+                            "order": {
+                                "id": 8003,
+                                "type": "limit",
+                                "symbol": "SPY",
+                                "side": "buy",
+                                "quantity": 5.0,
+                                "status": "open",
+                                "duration": "gtc",
+                                "price": 580.0,
+                                "class": "equity",
+                                "tag": "TAG-P2-3",
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"orders": "null"})
+        if path.endswith("/positions"):
+            return httpx.Response(
+                200,
+                json={
+                    "positions": {
+                        "position": {
+                            "id": 501,
+                            "symbol": "AAPL",
+                            "quantity": 100.0,
+                            "cost_basis": 20000.0,
+                            "date_acquired": "2026-12-01T14:30:00.000Z",
+                        }
+                    }
+                },
+            )
+        if path.endswith("/markets/quotes"):
+            return httpx.Response(
+                200,
+                json={
+                    "quotes": {
+                        "quote": {
+                            "symbol": "AAPL",
+                            "last": 225.50,
+                            "bid": 225.45,
+                            "ask": 225.55,
+                            "bidsize": 10,
+                            "asksize": 10,
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404, json={"errors": {"error": "not found"}})
+
+    manifest = build_manifest()
+    stk_desc = manifest.routes["TRADIER___STK"]
+    feed = TradierRequestDataStock(
+        queue.Queue(),
+        environment="sandbox",
+        account_id="VA00001234",
+        access_token="trd-tok-bhs07",
+        transport=httpx.MockTransport(_paginated_handler),
+    )
+    cfg = _Cfg(
+        options={
+            "orders_page_size": "2",
+            "history_page_limit": "2",
+            "max_pagination_pages": "4",
+            "enrich_position_marks": "true",
+        }
+    )
+    with TradierLiveRouteDriver(
+        manifest=manifest, descriptor=stk_desc, route_config=cfg, feed=feed
+    ) as drv:
+        # Cursor stability: fetch initial 2 fills, record cursor, then prepend a newer fill at
+        # index 0 of `/history` (pushing MSFT to page 2!) — incremental fetch MUST return ONLY the
+        # 1 new fill without re-emitting historical AAPL or MSFT!
+        fills_1, cur_1 = drv.fetch_fills("VA00001234")
+        assert [f.symbol for f in fills_1] == ["MSFT", "AAPL"]
+        assert cur_1 is not None
+
+        history_events.insert(
+            0,
+            {
+                "amount": -5850.0,
+                "date": "2026-12-09T14:55:00.000Z",
+                "type": "trade",
+                "trade": {
+                    "commission": 0.0,
+                    "description": "SPDR S&P 500",
+                    "price": 585.00,
+                    "quantity": 10.0,
+                    "symbol": "SPY",
+                    "trade_type": "equity",
+                },
+            },
+        )
+        fills_2, cur_2 = drv.fetch_fills("VA00001234", cursor=cur_1)
+        assert [f.symbol for f in fills_2] == ["SPY"]
+        assert cur_2 != cur_1
+
+        # Cold-start multi-page tag lookup on Page 2, then multi-page open orders
+        found_p2 = drv.get_order("VA00001234", "SPY", client_order_id="TAG-P2-3")
+        assert found_p2 is not None
+        assert found_p2.order_id == "8003"
+        open_ords = drv.fetch_open_orders("VA00001234")
+        assert [o.order_id for o in open_ords] == ["8001", "8002", "8003"]
+
+        # Batch quote mark enrichment on `fetch_positions`
+        pos = drv.fetch_positions("VA00001234")
+        assert len(pos) == 1
+        assert pos[0].mark_price == Decimal("225.50")
+        assert pos[0].unrealized_pnl == Decimal("2550.00")
+
+    # 2. Canonical `_bars` cache key (`seed_bars(..., "1min")` -> `get_bars(..., "1m")`)
+    # and `seed_orderbook` crossed/non-positive level validation
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=stk_desc,
+        route_config=_Cfg(environment="paper"),
+    ) as paper_drv:
+        b = BarSnapshot(
+            route="TRADIER___STK",
+            symbol="AAPL",
+            timeframe="1m",
+            open_time_utc=datetime(2026, 12, 9, 14, 30, tzinfo=UTC),
+            open=Decimal("224.0"),
+            high=Decimal("225.0"),
+            low=Decimal("223.8"),
+            close=Decimal("224.6"),
+            volume=Decimal("1500"),
+        )
+        paper_drv.seed_bars("AAPL", "1min", [b])
+        assert len(paper_drv.get_bars("AAPL", "1m")) == 1
+
+        with pytest.raises(ContractError):
+            paper_drv.seed_orderbook(
+                OrderBookSnapshot(
+                    route="TRADIER___STK",
+                    symbol="AAPL",
+                    bids=((Decimal("225.60"), Decimal("100")),),
+                    asks=((Decimal("225.50"), Decimal("100")),),
+                )
+            )
+        with pytest.raises(ContractError):
+            paper_drv.seed_orderbook(
+                OrderBookSnapshot(
+                    route="TRADIER___STK",
+                    symbol="AAPL",
+                    bids=((Decimal("0"), Decimal("100")),),
+                    asks=((Decimal("225.50"), Decimal("100")),),
+                )
+            )

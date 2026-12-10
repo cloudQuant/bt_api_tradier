@@ -22,6 +22,8 @@ strict 3-way environment & execution-backend separation:
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import queue
 import threading
 import time
@@ -78,6 +80,7 @@ from bt_api_tradier.containers import (
     extract_tradier_order_rows,
     extract_tradier_position_rows,
     project_tradier_bar_snapshots,
+    unwrap_tradier_items,
 )
 from bt_api_tradier.direct_write_provider import (
     TradierDirectWriteProvider,
@@ -441,8 +444,33 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         for scope, ev in matched:
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
+    @staticmethod
+    def _canonical_bar_key(canon_symbol: str, timeframe: str) -> tuple[str, str]:
+        ep_kind, native_iv = resolve_tradier_bar_endpoint(timeframe)
+        return canon_symbol, f"{ep_kind}:{native_iv}"
+
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
         canon = self.canonical_symbol(book.symbol)
+        for px, sz in (*book.bids, *book.asks):
+            if px <= Decimal("0") or sz <= Decimal("0"):
+                raise ContractError(
+                    f"[{self.descriptor.route_key}] OrderBook levels must be > 0 on {canon}"
+                )
+        for i in range(len(book.bids) - 1):
+            if book.bids[i][0] < book.bids[i + 1][0]:
+                raise ContractError(
+                    f"[{self.descriptor.route_key}] Unsorted bids on {canon}"
+                )
+        for i in range(len(book.asks) - 1):
+            if book.asks[i][0] > book.asks[i + 1][0]:
+                raise ContractError(
+                    f"[{self.descriptor.route_key}] Unsorted asks on {canon}"
+                )
+        if book.bids and book.asks and book.bids[0][0] >= book.asks[0][0]:
+            raise ContractError(
+                f"[{self.descriptor.route_key}] Crossed BBO on {canon}: "
+                f"{book.bids[0][0]} >= {book.asks[0][0]}"
+            )
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
             symbol=canon,
@@ -456,9 +484,9 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
         canon = self.canonical_symbol(symbol)
-        resolve_tradier_bar_endpoint(timeframe)
+        bar_key = self._canonical_bar_key(canon, timeframe)
         with self._lock:
-            self._bars[(canon, timeframe.strip())] = tuple(bars)
+            self._bars[bar_key] = tuple(bars)
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
         with self._lock:
@@ -762,7 +790,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ContractError(f"[TRADIER] limit must be a positive integer, got {limit!r}")
         canon = self.canonical_symbol(symbol)
-        resolve_tradier_bar_endpoint(timeframe)
+        bar_key = self._canonical_bar_key(canon, timeframe)
 
         if self.is_remote_backend:
             self._require_remote_credentials("get_bars")
@@ -779,11 +807,11 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             )
             sliced = bars[-min(limit, 5000) :]
             with self._lock:
-                self._bars[(canon, timeframe.strip())] = sliced
+                self._bars[bar_key] = sliced
             return sliced
 
         with self._lock:
-            seeded = self._bars.get((canon, timeframe.strip()))
+            seeded = self._bars.get(bar_key)
         if seeded is not None:
             return seeded[-min(limit, 5000) :]
         return ()
@@ -1006,6 +1034,60 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                         },
                     )
                 )
+            if out and self._options.get("enrich_position_marks", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+            }:
+                with contextlib.suppress(Exception):
+                    q_resp = self._feed.get_quotes([p.symbol for p in out])
+                    q_raw = self._unwrap_remote_payload(q_resp, reason="position_marks")
+                    marks_by_sym: dict[str, Decimal] = {}
+                    for q_row in unwrap_tradier_items(
+                        q_raw, outer_key="quotes", inner_key="quote"
+                    ):
+                        q_sym = str(q_row.get("symbol") or "").strip().upper()
+                        if not q_sym:
+                            continue
+                        tk_c = TradierTickerData(
+                            q_row, q_sym, self._market_type, has_been_json_encoded=True
+                        )
+                        q_decs = tk_c.extract_decimals_usd()
+                        mk = q_decs["last_price"] or q_decs["bid_price"] or q_decs["ask_price"]
+                        if mk is not None and mk > Decimal("0"):
+                            marks_by_sym[q_sym] = mk
+                    if marks_by_sym:
+                        enriched: list[PositionSnapshot] = []
+                        for p in out:
+                            mk_px = marks_by_sym.get(p.symbol)
+                            if mk_px is None:
+                                enriched.append(p)
+                                continue
+                            upnl: Decimal | None = None
+                            if p.avg_entry_price is not None and p.avg_entry_price > Decimal("0"):
+                                diff = (
+                                    (mk_px - p.avg_entry_price)
+                                    if p.position_side != "SHORT"
+                                    else (p.avg_entry_price - mk_px)
+                                )
+                                upnl = (diff * p.quantity * mult).quantize(Decimal("0.01"))
+                            enriched.append(
+                                PositionSnapshot(
+                                    route=p.route,
+                                    account_id=p.account_id,
+                                    symbol=p.symbol,
+                                    position_side=p.position_side,
+                                    quantity=p.quantity,
+                                    quantity_unit=p.quantity_unit,
+                                    avg_entry_price=p.avg_entry_price,
+                                    mark_price=mk_px,
+                                    unrealized_pnl=upnl,
+                                    strategy_id=p.strategy_id,
+                                    observed_at_utc=p.observed_at_utc,
+                                    venue_extensions=dict(p.venue_extensions),
+                                )
+                            )
+                        out = enriched
             return tuple(out)
 
         with self._lock:
@@ -1015,17 +1097,99 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 if p.account_id == account_id
             )
 
+    def _max_pagination_pages(self) -> int:
+        raw = self._options.get("max_pagination_pages", "5")
+        try:
+            return min(20, max(1, int(raw)))
+        except ValueError:
+            return 5
+
+    def _fetch_paginated_order_rows(
+        self, wire_acct: str, *, reason: str
+    ) -> tuple[Mapping[str, Any], ...]:
+        max_pages = self._max_pagination_pages()
+        try:
+            page_sz = max(1, int(self._options.get("orders_page_size", "25")))
+        except ValueError:
+            page_sz = 25
+        collected: list[Mapping[str, Any]] = []
+        seen_oids: set[str] = set()
+        for page_num in range(1, max_pages + 1):
+            p_arg: int | None = page_num if page_num > 1 else None
+            resp = self._call_remote_read(
+                reason,
+                functools.partial(
+                    self._feed.get_orders,
+                    account_id=wire_acct,
+                    include_tags=True,
+                    page=p_arg,
+                ),
+            )
+            payload = self._unwrap_remote_payload(resp, reason=reason)
+            page_rows = extract_tradier_order_rows(payload)
+            if not page_rows:
+                break
+            new_in_page = 0
+            for r in page_rows:
+                rid = str(r.get("id") or "").strip()
+                if rid and rid in seen_oids:
+                    continue
+                if rid:
+                    seen_oids.add(rid)
+                collected.append(r)
+                new_in_page += 1
+            if len(page_rows) < page_sz or new_in_page == 0:
+                break
+        return tuple(collected)
+
+    def _fetch_paginated_history_rows(
+        self, wire_acct: str, *, cursor_ms: int
+    ) -> tuple[Mapping[str, Any], ...]:
+        max_pages = self._max_pagination_pages()
+        has_custom_limit = "history_page_limit" in self._options
+        try:
+            page_sz = min(500, max(1, int(self._options.get("history_page_limit", "25"))))
+        except ValueError:
+            page_sz = 25
+        collected: list[Mapping[str, Any]] = []
+        seen_page_sigs: set[str] = set()
+        for page_num in range(1, max_pages + 1):
+            p_arg: int | None = page_num if page_num > 1 else None
+            lim_arg: int | None = page_sz if (has_custom_limit or page_num > 1) else None
+            resp = self._call_remote_read(
+                "fills_unavailable",
+                functools.partial(
+                    self._feed.get_account_history,
+                    account_id=wire_acct,
+                    activity_type="trade,option",
+                    page=p_arg,
+                    limit=lim_arg,
+                ),
+            )
+            payload = self._unwrap_remote_payload(resp, reason="fills_unavailable")
+            raw_events = unwrap_tradier_items(payload, outer_key="history", inner_key="event")
+            if not raw_events:
+                break
+            sig = hashlib.sha256(repr(raw_events).encode("utf-8")).hexdigest()
+            if sig in seen_page_sigs:
+                break
+            seen_page_sigs.add(sig)
+            page_trades = extract_tradier_history_trade_rows(payload)
+            collected.extend(page_trades)
+            if len(raw_events) < page_sz:
+                break
+            if cursor_ms >= 0:
+                oldest_dt = parse_tradier_timestamp_utc(raw_events[-1].get("date"))
+                if int(oldest_dt.timestamp() * 1000) < cursor_ms:
+                    break
+        return tuple(collected)
+
     def fetch_open_orders(self, account_id: str) -> tuple[OrderSnapshot, ...]:
         self._ensure_open()
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_open_orders")
             wire_acct = self._resolve_wire_account_id(account_id)
-            resp = self._call_remote_read(
-                "open_orders_unavailable",
-                lambda: self._feed.get_orders(account_id=wire_acct, include_tags=True),
-            )
-            payload = self._unwrap_remote_payload(resp, reason="open_orders_unavailable")
-            rows = extract_tradier_order_rows(payload)
+            rows = self._fetch_paginated_order_rows(wire_acct, reason="open_orders_unavailable")
             if not rows:
                 return ()
 
@@ -1102,22 +1266,29 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_fills")
             wire_acct = self._resolve_wire_account_id(account_id)
-            resp = self._call_remote_read(
-                "fills_unavailable",
-                lambda: self._feed.get_account_history(
-                    account_id=wire_acct,
-                    activity_type="trade,option",
-                ),
-            )
-            payload = self._unwrap_remote_payload(resp, reason="fills_unavailable")
-            rows = extract_tradier_history_trade_rows(payload)
+            rows = self._fetch_paginated_history_rows(wire_acct, cursor_ms=cur_ms)
             if not rows:
                 return (), cursor
 
             want_opt = self._market_type == "OPT"
             unit: QuantityUnit = "contracts" if want_opt else "shares"
-            matching: list[tuple[int, FillSnapshot]] = []
-            for idx, row in enumerate(rows):
+            candidates: list[
+                tuple[
+                    int,
+                    int,
+                    str,
+                    OrderSide,
+                    Decimal,
+                    Decimal,
+                    Decimal,
+                    Decimal,
+                    datetime,
+                    str,
+                    str,
+                    str,
+                ]
+            ] = []
+            for rev_rank, row in enumerate(reversed(rows)):
                 trade_sub = (
                     row.get("trade") if isinstance(row.get("trade"), Mapping) else row.get("option")
                 )
@@ -1164,12 +1335,57 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     )
                     or OrderSide.BUY
                 )
-                fid = str(row.get("id") or f"TRD-{exec_ms}-{canon}-{side.value}-{idx:04d}")
+                explicit_id = str(row.get("id") or sub.get("id") or "").strip()
+                oid_raw = str(row.get("order_id") or sub.get("order_id") or "").strip()
+                candidates.append(
+                    (
+                        exec_ms,
+                        rev_rank,
+                        canon,
+                        side,
+                        qty,
+                        px,
+                        comm,
+                        amt,
+                        ts_utc,
+                        desc,
+                        explicit_id,
+                        oid_raw,
+                    )
+                )
+
+            candidates.sort(key=lambda c: (c[0], c[1]))
+            fp_counts: dict[str, int] = {}
+            matching: list[tuple[int, FillSnapshot]] = []
+            for (
+                exec_ms,
+                _rank,
+                canon,
+                side,
+                qty,
+                px,
+                comm,
+                amt,
+                ts_utc,
+                desc,
+                explicit_id,
+                oid_raw,
+            ) in candidates:
+                base_fp = f"{exec_ms}|{canon}|{side.value}|{qty}|{px}|{amt}|{oid_raw}"
+                occ = fp_counts.get(base_fp, 0)
+                fp_counts[base_fp] = occ + 1
+                if explicit_id:
+                    fid = explicit_id
+                else:
+                    digest = hashlib.sha256(
+                        f"{base_fp}|{occ}".encode()
+                    ).hexdigest()[:16]
+                    fid = f"TRD-{exec_ms}-{digest}"
                 if not is_fill_after_cursor(
                     exec_ms=exec_ms, fill_id=fid, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     continue
-                oid = str(row.get("order_id") or sub.get("order_id") or fid)
+                oid = oid_raw or fid
                 coid = self._direct_writer.lookup_client_order_id(oid, account_id=account_id)
                 strat = self._direct_writer.lookup_strategy_id(oid)
                 snap = FillSnapshot(
@@ -1191,7 +1407,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                         "exchange": "TRADIER",
                         "environment": self._environment,
                         "execution_backend": self._active_backend,
-                        "description": str(sub.get("description") or row.get("description") or ""),
+                        "description": desc,
                     },
                 )
                 matching.append((exec_ms, snap))
@@ -1284,15 +1500,10 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 )
                 return snap if snap.symbol == canon else None
 
-            # Fallback: scan `/accounts/{id}/orders?includeTags=true` by `tag == client_order_id`
-            orders_resp = self._call_remote_read(
-                "orders_list_unavailable",
-                lambda: self._feed.get_orders(account_id=wire_acct, include_tags=True),
-            )
-            orders_payload = self._unwrap_remote_payload(
-                orders_resp, reason="orders_list_unavailable"
-            )
-            for row in extract_tradier_order_rows(orders_payload):
+            # Fallback: scan `/accounts/{id}/orders?includeTags=true` across bounded pages
+            for row in self._fetch_paginated_order_rows(
+                wire_acct, reason="orders_list_unavailable"
+            ):
                 r_oid = str(row.get("id") or "").strip()
                 r_tag = str(row.get("tag") or "").strip()
                 if coid_clean and r_tag == coid_clean:
