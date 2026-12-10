@@ -117,8 +117,10 @@ __all__ = [
     "create_tradier_live_route_driver",
 ]
 
+_K = TypeVar("_K")
 _T = TypeVar("_T")
 _MAX_SNAPSHOT_CACHE = 512
+_MAX_SPEC_CACHE = 2048
 
 
 class TradierLiveRouteDriver(TradierPaperExecutionMixin):
@@ -253,7 +255,9 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 "[TRADIER] Live production writes require options['allow_production_write']='true'"
             )
 
-        self._specs: dict[str, InstrumentSpec] = build_default_tradier_specs(self._market_type)
+        self._specs: OrderedDict[str, InstrumentSpec] = OrderedDict(
+            build_default_tradier_specs(self._market_type)
+        )
         self._specs_fetched_at: dict[str, float] = {}
         self._specs_ttl_sec: float = max(
             0.0, float(to_decimal(self._options.get("specs_cache_ttl_sec", "300"), "300"))
@@ -265,7 +269,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Strictly isolated local paper USD ledger (`execution_backend == 'local_paper'` only)
@@ -359,13 +363,15 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
 
     @staticmethod
     def _cache_put_locked(
-        cache: OrderedDict[str, _T],
-        key: str,
+        cache: OrderedDict[_K, _T],
+        key: _K,
         value: _T,
+        *,
+        max_entries: int = _MAX_SNAPSHOT_CACHE,
     ) -> None:
         cache[key] = value
         cache.move_to_end(key)
-        while len(cache) > _MAX_SNAPSHOT_CACHE:
+        while len(cache) > max_entries:
             cache.popitem(last=False)
 
     def canonical_symbol(self, symbol: str) -> str:
@@ -487,7 +493,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         canon = self.canonical_symbol(symbol)
         bar_key = self._canonical_bar_key(canon, timeframe)
         with self._lock:
-            self._bars[bar_key] = tuple(bars)
+            self._cache_put_locked(self._bars, bar_key, tuple(bars))
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
         with self._lock:
@@ -530,7 +536,11 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             for sp in projected:
                 canon = sp.instrument_id.canonical_symbol
                 self._specs[canon] = sp
+                self._specs.move_to_end(canon)
                 self._specs_fetched_at[canon] = now_mono
+            while len(self._specs) > _MAX_SPEC_CACHE:
+                ev_sym, _ = self._specs.popitem(last=False)
+                self._specs_fetched_at.pop(ev_sym, None)
         return len(projected)
 
     # ------------------------------------------------------------------
@@ -662,6 +672,10 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     contract_multiplier=Decimal("1"),
                 )
             self._specs[canon] = fallback
+            self._specs.move_to_end(canon)
+            while len(self._specs) > _MAX_SPEC_CACHE:
+                ev_sym, _ = self._specs.popitem(last=False)
+                self._specs_fetched_at.pop(ev_sym, None)
             return fallback
 
     def get_ticker(self, symbol: str) -> TickerSnapshot:
@@ -808,7 +822,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             )
             sliced = bars[-min(limit, 5000) :]
             with self._lock:
-                self._bars[bar_key] = sliced
+                self._cache_put_locked(self._bars, bar_key, sliced)
             return sliced
 
         with self._lock:

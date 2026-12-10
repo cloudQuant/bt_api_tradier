@@ -65,8 +65,13 @@ from bt_api_tradier.normalization import (
 __all__ = [
     "ACTIVE_PAPER_STATUSES",
     "DEFAULT_PAPER_REF_PRICES_USD",
+    "MAX_PAPER_FILL_HISTORY",
+    "MAX_PAPER_TRACKED_ORDERS",
     "TradierPaperExecutionMixin",
 ]
+
+MAX_PAPER_TRACKED_ORDERS = 4096
+MAX_PAPER_FILL_HISTORY = 4096
 
 ACTIVE_PAPER_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     {
@@ -129,6 +134,31 @@ class TradierPaperExecutionMixin:
                 "locked": Decimal("0"),
             }
         return self._paper_balances[account_id]
+
+    def _prune_paper_history_locked(
+        self,
+        *,
+        max_orders: int = MAX_PAPER_TRACKED_ORDERS,
+        max_fills: int = MAX_PAPER_FILL_HISTORY,
+    ) -> None:
+        while len(self._paper_orders) > max_orders:
+            evict_oid = next(
+                (
+                    oid
+                    for oid, snap in self._paper_orders.items()
+                    if snap.status not in ACTIVE_PAPER_STATUSES
+                ),
+                None,
+            )
+            if evict_oid is None:
+                break
+            ev_snap = self._paper_orders.pop(evict_oid)
+            if ev_snap.client_order_id:
+                ckey = (ev_snap.account_id, ev_snap.client_order_id)
+                if self._paper_order_id_by_coid.get(ckey) == evict_oid:
+                    self._paper_order_id_by_coid.pop(ckey, None)
+        if len(self._paper_fills) > max_fills:
+            del self._paper_fills[:-max_fills]
 
     def _release_paper_order_lock_locked(self, order_id: str) -> Decimal:
         locked_entry = self._paper_locked_by_oid.pop(order_id, None)
@@ -365,6 +395,7 @@ class TradierPaperExecutionMixin:
             },
         )
         self._paper_fills.append(fill_snap)
+        self._prune_paper_history_locked()
         return filled_order, fill_snap, pos_snap
 
     def _try_trigger_and_fill_paper_order_locked(
@@ -1108,6 +1139,7 @@ class TradierPaperExecutionMixin:
                 venue_extensions=dict(existing.venue_extensions),
             )
             self._paper_orders[canceled.order_id] = canceled
+            self._prune_paper_history_locked()
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,

@@ -399,6 +399,7 @@ class TradierDirectWriteProvider:
         self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
         self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._order_id_by_tag: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._tag_by_order_id: dict[str, tuple[str, str]] = {}
         self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
         self._strategy_by_order_id: OrderedDict[str, str | None] = OrderedDict()
         self._last_order_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
@@ -505,15 +506,26 @@ class TradierDirectWriteProvider:
         strategy_id: str | None,
     ) -> None:
         acct_key = (snap.account_id, coid_str)
+        clean_tag = clean_tradier_str(tag_str) or clean_tradier_str(
+            snap.venue_extensions.get("tag")
+        )
         with self._lock:
             self._order_id_by_coid[coid_str] = oid_str
             self._order_id_by_coid.move_to_end(coid_str)
             self._order_id_by_acct_coid[acct_key] = oid_str
             self._order_id_by_acct_coid.move_to_end(acct_key)
-            if tag_str:
-                tag_key = (snap.account_id, tag_str)
+            if clean_tag:
+                tag_key = (snap.account_id, clean_tag)
+                prev_tag_key = self._tag_by_order_id.get(oid_str)
+                if (
+                    prev_tag_key is not None
+                    and prev_tag_key != tag_key
+                    and self._order_id_by_tag.get(prev_tag_key) == oid_str
+                ):
+                    self._order_id_by_tag.pop(prev_tag_key, None)
                 self._order_id_by_tag[tag_key] = oid_str
                 self._order_id_by_tag.move_to_end(tag_key)
+                self._tag_by_order_id[oid_str] = tag_key
             self._coid_by_order_id[oid_str] = coid_str
             self._coid_by_order_id.move_to_end(oid_str)
             self._last_order_by_id[oid_str] = snap
@@ -539,12 +551,23 @@ class TradierDirectWriteProvider:
                     evicted_oid, evicted_coid = self._coid_by_order_id.popitem(last=False)
                 evicted_snap = self._last_order_by_id.pop(evicted_oid, None)
                 self._strategy_by_order_id.pop(evicted_oid, None)
+                evicted_tag_key = self._tag_by_order_id.pop(evicted_oid, None)
+                if (
+                    evicted_tag_key is not None
+                    and self._order_id_by_tag.get(evicted_tag_key) == evicted_oid
+                ):
+                    self._order_id_by_tag.pop(evicted_tag_key, None)
                 if self._order_id_by_coid.get(evicted_coid) == evicted_oid:
                     self._order_id_by_coid.pop(evicted_coid, None)
                 if evicted_snap is not None:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+                    ev_snap_tag = clean_tradier_str(evicted_snap.venue_extensions.get("tag"))
+                    if ev_snap_tag:
+                        ev_snap_tkey = (evicted_snap.account_id, ev_snap_tag)
+                        if self._order_id_by_tag.get(ev_snap_tkey) == evicted_oid:
+                            self._order_id_by_tag.pop(ev_snap_tkey, None)
 
     def _redact(self, msg: object) -> str:
         return redact_tradier_sensitive_data(str(msg), self._feed.credential_binding)

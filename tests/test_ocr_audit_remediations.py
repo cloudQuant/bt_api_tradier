@@ -556,4 +556,151 @@ def test_ocr_04_release_workflow_permissions_quality_gate_and_artifact_handoff()
     assert "actions/checkout" not in pypi_section
 
 
+def test_ocr_05_lru_tag_eviction_cleanup_and_bounded_driver_paper_caches() -> None:
+    from datetime import UTC, datetime
+
+    from bt_api_base.contracts.models import (
+        BarSnapshot,
+        FillSnapshot,
+        OrderLifecycleStatus,
+        OrderSide,
+        OrderType,
+    )
+
+    from bt_api_tradier.direct_write_provider import TradierDirectWriteProvider
+    from tests.conftest import build_mock_feed
+
+    # 1. `TradierDirectWriteProvider._record_tracked_order` evicts `_order_id_by_tag` in lockstep
+    #    with `_coid_by_order_id`, while preserving active (`OPEN`) orders over terminal ones!
+    feed = build_mock_feed(market_type="STK")
+    writer = TradierDirectWriteProvider(feed, route="TRADIER___STK", max_tracked_orders=16)
+    try:
+        active_snap = project_tradier_order_snapshot(
+            {"order": {"id": 900, "status": "open", "symbol": "AAPL", "tag": "TAG-ACTIVE"}},
+            route="TRADIER___STK",
+            account_id="VA00001234",
+            codec=TradierSymbolCodec("STK"),
+            symbol_fallback="AAPL",
+        )
+        writer._record_tracked_order(
+            oid_str="900",
+            coid_str="COID-ACTIVE",
+            tag_str="TAG-ACTIVE",
+            snap=active_snap,
+            strategy_id=None,
+        )
+        for idx in range(30):
+            term_snap = project_tradier_order_snapshot(
+                {
+                    "order": {
+                        "id": 1000 + idx,
+                        "status": "canceled",
+                        "symbol": "AAPL",
+                        "tag": f"TAG-{idx}",
+                    }
+                },
+                route="TRADIER___STK",
+                account_id="VA00001234",
+                codec=TradierSymbolCodec("STK"),
+                symbol_fallback="AAPL",
+            )
+            writer._record_tracked_order(
+                oid_str=str(1000 + idx),
+                coid_str=f"COID-{idx}",
+                tag_str=f"TAG-{idx}",
+                snap=term_snap,
+                strategy_id=None,
+            )
+
+        assert len(writer._coid_by_order_id) == 16
+        assert len(writer._order_id_by_tag) == 16
+        # Active order 900 is retained; oldest terminal TAG-0..TAG-14 are evicted cleanly!
+        assert writer.lookup_venue_order_id("TAG-ACTIVE", account_id="VA00001234") == "900"
+        assert writer.lookup_venue_order_id("TAG-0", account_id="VA00001234") is None
+        assert writer.lookup_venue_order_id("TAG-29", account_id="VA00001234") == "1029"
+    finally:
+        feed.disconnect()
+
+    # 2. `TradierLiveRouteDriver._bars` LRU cap (`<= 512`) and `_prune_paper_history_locked`
+    manifest = build_manifest()
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___STK"],
+    ) as pdrv:
+        sample_bar = BarSnapshot(
+            route="TRADIER___STK",
+            symbol="AAPL",
+            timeframe="1d",
+            open_time_utc=datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+            open=Decimal("220"),
+            high=Decimal("225"),
+            low=Decimal("219"),
+            close=Decimal("224"),
+            volume=Decimal("1000"),
+        )
+        for i in range(530):
+            pdrv.seed_bars(f"S{i:04d}", "1d", [sample_bar])
+        assert len(pdrv._bars) == 512
+
+        # Paper history prunes terminal orders/fills while preserving active orders
+        now_utc = datetime.now(UTC)
+        pdrv._paper_orders["P-OPEN"] = OrderSnapshot(
+            route="TRADIER___STK",
+            account_id="VA00001234",
+            symbol="AAPL",
+            order_id="P-OPEN",
+            client_order_id="C-OPEN",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            status=OrderLifecycleStatus.OPEN,
+            quantity=Decimal("10"),
+            filled_quantity=Decimal("0"),
+            quantity_unit="shares",
+            price=Decimal("200"),
+            updated_at_utc=now_utc,
+        )
+        pdrv._paper_order_id_by_coid[("VA00001234", "C-OPEN")] = "P-OPEN"
+        for i in range(25):
+            oid = f"P-DONE-{i}"
+            coid = f"C-DONE-{i}"
+            pdrv._paper_orders[oid] = OrderSnapshot(
+                route="TRADIER___STK",
+                account_id="VA00001234",
+                symbol="AAPL",
+                order_id=oid,
+                client_order_id=coid,
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                status=OrderLifecycleStatus.FILLED,
+                quantity=Decimal("1"),
+                filled_quantity=Decimal("1"),
+                quantity_unit="shares",
+                updated_at_utc=now_utc,
+            )
+            pdrv._paper_order_id_by_coid[("VA00001234", coid)] = oid
+            pdrv._paper_fills.append(
+                FillSnapshot(
+                    route="TRADIER___STK",
+                    account_id="VA00001234",
+                    symbol="AAPL",
+                    fill_id=f"F-{i}",
+                    order_id=oid,
+                    client_order_id=coid,
+                    side=OrderSide.BUY,
+                    price=Decimal("200"),
+                    quantity=Decimal("1"),
+                    quantity_unit="shares",
+                    fee=Decimal("0"),
+                    fee_currency="USD",
+                    occurred_at_utc=now_utc,
+                )
+            )
+        pdrv._prune_paper_history_locked(max_orders=10, max_fills=10)
+        assert len(pdrv._paper_orders) == 10
+        assert "P-OPEN" in pdrv._paper_orders
+        assert ("VA00001234", "C-DONE-0") not in pdrv._paper_order_id_by_coid
+        assert len(pdrv._paper_fills) == 10
+
+
+
 
