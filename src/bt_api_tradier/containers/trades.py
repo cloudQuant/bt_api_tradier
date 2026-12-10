@@ -23,7 +23,11 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
-from bt_api_tradier.normalization import infer_tradier_history_trade_side, to_decimal
+from bt_api_tradier.normalization import (
+    clean_tradier_str,
+    infer_tradier_history_trade_side,
+    to_decimal,
+)
 
 __all__ = [
     "TradierTradeData",
@@ -73,9 +77,13 @@ def extract_tradier_history_trade_rows(raw: Any) -> tuple[Mapping[str, Any], ...
 
 
 def _stable_trade_id(row: Mapping[str, Any], sub: Mapping[str, Any]) -> str:
-    explicit = row.get("id") or sub.get("id") or row.get("trade_id")
-    if explicit is not None and str(explicit).strip():
-        return str(explicit).strip()
+    explicit = (
+        clean_tradier_str(row.get("id"))
+        or clean_tradier_str(sub.get("id"))
+        or clean_tradier_str(row.get("trade_id"))
+    )
+    if explicit is not None:
+        return explicit
     fingerprint = "|".join(
         [
             str(sub.get("symbol") or row.get("symbol") or ""),
@@ -129,16 +137,18 @@ class TradierTradeData(TradeData):
         )
         sub: Mapping[str, Any] = sub_raw if isinstance(sub_raw, Mapping) else {}
 
-        sym = str(
-            sub.get("option_symbol")
-            or sub.get("symbol")
-            or row.get("symbol")
-            or self.symbol_name
+        sym = (
+            clean_tradier_str(sub.get("option_symbol"), upper=True)
+            or clean_tradier_str(sub.get("symbol"), upper=True)
+            or clean_tradier_str(row.get("symbol"), upper=True)
+            or clean_tradier_str(self.symbol_name, upper=True)
             or ""
-        ).strip().upper()
+        )
         self.trade_symbol_name = sym
         self.trade_id = _stable_trade_id(row, sub) if row else None
-        self.order_id = str(row.get("order_id") or sub.get("order_id") or "").strip() or None
+        self.order_id = clean_tradier_str(row.get("order_id")) or clean_tradier_str(
+            sub.get("order_id")
+        )
 
         qty_val = (
             sub.get("quantity")
@@ -151,8 +161,14 @@ class TradierTradeData(TradeData):
         self.trade_volume = float(abs(qty_dec)) if qty_val is not None else None
 
         amt_dec = to_decimal(row.get("amount"), "0")
-        ttype_raw = str(sub.get("trade_type") or row.get("type") or "")
-        desc_raw = str(sub.get("description") or row.get("description") or "")
+        ttype_raw = (
+            clean_tradier_str(sub.get("trade_type")) or clean_tradier_str(row.get("type")) or ""
+        )
+        desc_raw = (
+            clean_tradier_str(sub.get("description"))
+            or clean_tradier_str(row.get("description"))
+            or ""
+        )
         inferred = infer_tradier_history_trade_side(
             raw_qty=qty_dec,
             amount=amt_dec,
@@ -162,8 +178,8 @@ class TradierTradeData(TradeData):
         )
         self.trade_side = inferred.value if inferred is not None else None
 
-        self.trade_type = (
-            str(sub.get("trade_type") or row.get("type") or "").strip().upper() or None
+        self.trade_type = clean_tradier_str(sub.get("trade_type"), upper=True) or clean_tradier_str(
+            row.get("type"), upper=True
         )
         px_raw = sub.get("price") if sub.get("price") is not None else row.get("price")
         if px_raw is None and row.get("proceeds") is not None and abs(qty_dec) > 0:

@@ -26,7 +26,7 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
-from bt_api_tradier.normalization import to_decimal
+from bt_api_tradier.normalization import clean_tradier_str, to_decimal
 from bt_api_tradier.symbol_codec import is_occ_option_symbol
 
 __all__ = [
@@ -106,9 +106,13 @@ class TradierPositionData(PositionData):
             if not row and not self._target_symbol:
                 row = rows[0]
 
-        sym = str(row.get("symbol") or self.symbol_name or "").strip().upper()
+        sym = (
+            clean_tradier_str(row.get("symbol"), upper=True)
+            or clean_tradier_str(self.symbol_name, upper=True)
+            or ""
+        )
         self.position_symbol_name = sym
-        self.position_id = str(row.get("id") or sym)
+        self.position_id = clean_tradier_str(row.get("id")) or sym
         qty = to_decimal(row.get("quantity"), "0")
         cost = to_decimal(row.get("cost_basis"), "0")
         self.total_cost_basis = float(cost)
@@ -132,7 +136,7 @@ class TradierPositionData(PositionData):
             if row.get("mark_price") is not None
             else (row.get("last") if row.get("last") is not None else row.get("close"))
         )
-        if raw_mk is not None and str(raw_mk).strip() not in {"", "null", "None"}:
+        if clean_tradier_str(raw_mk) is not None:
             mk_dec = to_decimal(raw_mk, "0")
             if mk_dec > Decimal("0") and qty != Decimal("0"):
                 self.mark_price = float(mk_dec)
@@ -140,7 +144,7 @@ class TradierPositionData(PositionData):
                 diff = (mk_dec - avg_px) if qty > Decimal("0") else (avg_px - mk_dec)
                 self.position_unrealized_pnl = float(diff * abs(qty) * mult)
 
-        self.date_acquired = str(row.get("date_acquired") or "").strip() or None
+        self.date_acquired = clean_tradier_str(row.get("date_acquired"))
         self.server_time = parse_epoch_seconds(self.date_acquired)
         self.has_been_init_data = True
         return self

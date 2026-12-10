@@ -97,6 +97,7 @@ from bt_api_tradier.feeds.request_base import TradierRequestData
 from bt_api_tradier.feeds.stock import TradierRequestDataStock
 from bt_api_tradier.instrument_rules import project_tradier_instrument_rules
 from bt_api_tradier.normalization import (
+    clean_tradier_str,
     infer_tradier_history_trade_side,
     is_fill_after_cursor,
     parse_tradier_fills_cursor,
@@ -988,7 +989,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             now_utc = datetime.now(UTC)
 
             for row in rows:
-                raw_sym = str(row.get("symbol") or "").strip().upper()
+                raw_sym = clean_tradier_str(row.get("symbol"), upper=True) or ""
                 if not raw_sym:
                     continue
                 is_opt = is_occ_option_symbol(raw_sym)
@@ -1011,7 +1012,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     symbol=canon,
                     contract_multiplier=mult,
                 )
-                acq_dt = row.get("date_acquired")
+                acq_dt = clean_tradier_str(row.get("date_acquired"))
                 obs_utc = parse_tradier_timestamp_utc(acq_dt) if acq_dt else now_utc
                 out.append(
                     PositionSnapshot(
@@ -1029,7 +1030,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                             "exchange": "TRADIER",
                             "environment": self._environment,
                             "execution_backend": self._active_backend,
-                            "position_id": str(row.get("id") or ""),
+                            "position_id": clean_tradier_str(row.get("id")) or "",
                             "cost_basis_usd": str(cost_basis),
                         },
                     )
@@ -1197,9 +1198,9 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             unit: QuantityUnit = "contracts" if want_opt else "shares"
             active: list[OrderSnapshot] = []
             for row in rows:
-                opt_sym = str(row.get("option_symbol") or "").strip().upper()
-                und_sym = str(row.get("symbol") or "").strip().upper()
-                cls_str = str(row.get("class") or "").strip().lower()
+                opt_sym = clean_tradier_str(row.get("option_symbol"), upper=True) or ""
+                und_sym = clean_tradier_str(row.get("symbol"), upper=True) or ""
+                cls_str = clean_tradier_str(row.get("class"), lower=True) or ""
                 is_opt_row = (
                     bool(opt_sym)
                     or cls_str in {"option", "multileg"}
@@ -1214,8 +1215,8 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     canon = self.canonical_symbol(target_sym)
                 except ContractError:
                     continue
-                oid = str(row.get("id") or "").strip()
-                tag_str = str(row.get("tag") or "").strip() or None
+                oid = clean_tradier_str(row.get("id")) or ""
+                tag_str = clean_tradier_str(row.get("tag"))
                 coid = self._direct_writer.lookup_client_order_id(
                     oid, tag=tag_str, account_id=account_id
                 )
@@ -1293,12 +1294,12 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     row.get("trade") if isinstance(row.get("trade"), Mapping) else row.get("option")
                 )
                 sub = trade_sub if isinstance(trade_sub, Mapping) else {}
-                raw_sym = str(
-                    sub.get("option_symbol")
-                    or sub.get("symbol")
-                    or row.get("symbol")
+                raw_sym = (
+                    clean_tradier_str(sub.get("option_symbol"), upper=True)
+                    or clean_tradier_str(sub.get("symbol"), upper=True)
+                    or clean_tradier_str(row.get("symbol"), upper=True)
                     or ""
-                ).strip().upper()
+                )
                 if not raw_sym or is_occ_option_symbol(raw_sym) != want_opt:
                     continue
                 try:
@@ -1323,8 +1324,16 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 ts_utc = parse_tradier_timestamp_utc(row.get("date"))
                 exec_ms = int(ts_utc.timestamp() * 1000)
                 amt = to_decimal(row.get("amount"), "0")
-                ttype = str(sub.get("trade_type") or row.get("type") or "")
-                desc = str(sub.get("description") or row.get("description") or "")
+                ttype = (
+                    clean_tradier_str(sub.get("trade_type"))
+                    or clean_tradier_str(row.get("type"))
+                    or ""
+                )
+                desc = (
+                    clean_tradier_str(sub.get("description"))
+                    or clean_tradier_str(row.get("description"))
+                    or ""
+                )
                 side = (
                     infer_tradier_history_trade_side(
                         raw_qty=raw_qty,
@@ -1335,8 +1344,14 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     )
                     or OrderSide.BUY
                 )
-                explicit_id = str(row.get("id") or sub.get("id") or "").strip()
-                oid_raw = str(row.get("order_id") or sub.get("order_id") or "").strip()
+                explicit_id = (
+                    clean_tradier_str(row.get("id")) or clean_tradier_str(sub.get("id")) or ""
+                )
+                oid_raw = (
+                    clean_tradier_str(row.get("order_id"))
+                    or clean_tradier_str(sub.get("order_id"))
+                    or ""
+                )
                 candidates.append(
                     (
                         exec_ms,
@@ -1482,7 +1497,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 rows = extract_tradier_order_rows(payload)
                 if not rows:
                     return None
-                tag_str = str(rows[0].get("tag") or "").strip() or None
+                tag_str = clean_tradier_str(rows[0].get("tag"))
                 coid = coid_clean or self._direct_writer.lookup_client_order_id(
                     resolved_oid, tag=tag_str, account_id=account_id
                 )
@@ -1504,8 +1519,8 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             for row in self._fetch_paginated_order_rows(
                 wire_acct, reason="orders_list_unavailable"
             ):
-                r_oid = str(row.get("id") or "").strip()
-                r_tag = str(row.get("tag") or "").strip()
+                r_oid = clean_tradier_str(row.get("id")) or ""
+                r_tag = clean_tradier_str(row.get("tag"))
                 if coid_clean and r_tag == coid_clean:
                     snap = project_tradier_order_snapshot(
                         row,

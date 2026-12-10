@@ -29,7 +29,7 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
-from bt_api_tradier.normalization import to_decimal
+from bt_api_tradier.normalization import clean_tradier_str, to_decimal
 
 __all__ = [
     "TradierOptionContractData",
@@ -110,15 +110,17 @@ class TradierOptionContractData(AutoInitMixin, GreeksData):
             if not row and not self._target_symbol:
                 row = rows[0]
 
-        sym = str(row.get("symbol") or self.symbol_name or "").strip().upper()
-        self.symbol_name = sym
-        self.underlying = str(row.get("underlying") or "").strip().upper() or None
-        self.root_symbol = (
-            str(row.get("root_symbol") or self.underlying or "").strip().upper() or None
+        sym = (
+            clean_tradier_str(row.get("symbol"), upper=True)
+            or clean_tradier_str(self.symbol_name, upper=True)
+            or ""
         )
-        self.option_type = str(row.get("option_type") or "").strip().lower() or None
-        self.expiration_date = str(row.get("expiration_date") or "").strip() or None
-        self.expiration_type = str(row.get("expiration_type") or "").strip().lower() or None
+        self.symbol_name = sym
+        self.underlying = clean_tradier_str(row.get("underlying"), upper=True)
+        self.root_symbol = clean_tradier_str(row.get("root_symbol"), upper=True) or self.underlying
+        self.option_type = clean_tradier_str(row.get("option_type"), lower=True)
+        self.expiration_date = clean_tradier_str(row.get("expiration_date"))
+        self.expiration_type = clean_tradier_str(row.get("expiration_type"), lower=True)
         self.strike = opt_decimal_float(row.get("strike"))
         csize_dec = to_decimal(row.get("contract_size"), "100")
         self.contract_size = int(csize_dec) if csize_dec > Decimal("0") else 100
@@ -143,7 +145,7 @@ class TradierOptionContractData(AutoInitMixin, GreeksData):
         self.mid_iv = opt_decimal_float(greeks.get("mid_iv"))
         self.ask_iv = opt_decimal_float(greeks.get("ask_iv"))
         self.smv_vol = opt_decimal_float(greeks.get("smv_vol"))
-        self.greeks_updated_at = str(greeks.get("updated_at") or "").strip() or None
+        self.greeks_updated_at = clean_tradier_str(greeks.get("updated_at"))
 
         self.server_time = parse_epoch_seconds(
             self.greeks_updated_at

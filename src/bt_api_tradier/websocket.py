@@ -63,7 +63,11 @@ from bt_api_tradier.environment import (
     parse_tradier_environment,
 )
 from bt_api_tradier.feeds.request_base import TradierRequestData
-from bt_api_tradier.normalization import parse_tradier_timestamp_utc, to_decimal
+from bt_api_tradier.normalization import (
+    clean_tradier_str,
+    parse_tradier_timestamp_utc,
+    to_decimal,
+)
 from bt_api_tradier.symbol_codec import TradierSymbolCodec, is_occ_option_symbol
 
 _VALID_MARKET_FILTERS: frozenset[str] = frozenset(
@@ -427,7 +431,7 @@ class TradierMarketStream(MarketStreamPort):
             ev_type = str(msg.get("type") or "quote").strip().lower()
             if ev_type == "timesale" and bool(msg.get("cancel")) is True:
                 continue
-            raw_sym = str(msg.get("symbol") or "").strip().upper()
+            raw_sym = clean_tradier_str(msg.get("symbol"), upper=True) or ""
             if not raw_sym:
                 continue
             try:
@@ -717,22 +721,38 @@ class TradierAccountStream:
                     self._engine.record_subscription_ack("heartbeat")
                 continue
 
-            acct = str(msg.get("account") or msg.get("account_id") or self.account_id).strip()
+            acct = (
+                clean_tradier_str(msg.get("account"))
+                or clean_tradier_str(msg.get("account_id"))
+                or self.account_id
+            )
             if acct in self._exclude_accounts:
                 continue
 
-            oid = str(msg.get("id") or msg.get("order_id") or "").strip()
+            oid = (
+                clean_tradier_str(msg.get("id"))
+                or clean_tradier_str(msg.get("order_id"))
+                or ""
+            )
             if not oid:
                 continue
-            sym = str(msg.get("option_symbol") or msg.get("symbol") or "").strip().upper()
+            sym = (
+                clean_tradier_str(msg.get("option_symbol"), upper=True)
+                or clean_tradier_str(msg.get("symbol"), upper=True)
+                or ""
+            )
             if not sym:
                 continue
             is_opt = is_occ_option_symbol(sym)
             q_unit: QuantityUnit = "contracts" if is_opt else "shares"
 
-            raw_side = str(msg.get("side") or "buy").strip().lower()
+            raw_side = clean_tradier_str(msg.get("side"), lower=True) or "buy"
             side = OrderSide.SELL if raw_side.startswith("sell") else OrderSide.BUY
-            raw_type = str(msg.get("order_type") or msg.get("type") or "limit").strip().lower()
+            raw_type = (
+                clean_tradier_str(msg.get("order_type"), lower=True)
+                or clean_tradier_str(msg.get("type"), lower=True)
+                or "limit"
+            )
             if raw_type == "market":
                 otype = OrderType.MARKET
             elif raw_type == "stop":
@@ -742,17 +762,18 @@ class TradierAccountStream:
             else:
                 otype = OrderType.LIMIT
 
-            raw_st = str(msg.get("status") or "open").strip().lower()
+            raw_st = clean_tradier_str(msg.get("status"), lower=True) or "open"
             status = _WS_ORDER_STATUS_MAP.get(raw_st, OrderLifecycleStatus.OPEN)
             qty = to_decimal(msg.get("quantity"), "0")
             filled = to_decimal(msg.get("exec_quantity"), "0")
             px_dec = to_decimal(msg.get("price"), "0")
             avg_dec = to_decimal(msg.get("avg_fill_price"), "0")
-            coid = str(msg.get("tag") or msg.get("partner_id") or "").strip() or None
+            coid = clean_tradier_str(msg.get("tag")) or clean_tradier_str(msg.get("partner_id"))
+            ts_cand = clean_tradier_str(msg.get("transaction_date")) or clean_tradier_str(
+                msg.get("create_date")
+            )
             ts_utc = (
-                parse_tradier_timestamp_utc(msg.get("transaction_date") or msg.get("create_date"))
-                if (msg.get("transaction_date") or msg.get("create_date"))
-                else datetime.now(UTC)
+                parse_tradier_timestamp_utc(ts_cand) if ts_cand is not None else datetime.now(UTC)
             )
             effect = (
                 PositionEffect.CLOSE

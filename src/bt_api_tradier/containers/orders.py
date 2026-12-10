@@ -28,6 +28,7 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
+from bt_api_tradier.normalization import clean_tradier_str
 
 __all__ = [
     "TradierOrderData",
@@ -145,13 +146,14 @@ class TradierOrderData(OrderData):
             else:
                 row = rows[0]
 
-        self.order_id = str(row.get("id") or "").strip() or None
-        tag_val = str(row.get("tag") or row.get("partner_id") or "").strip()
-        self.client_order_id = tag_val or None
-        self.order_class = str(row.get("class") or "").strip().lower() or None
+        self.order_id = clean_tradier_str(row.get("id"))
+        self.client_order_id = clean_tradier_str(row.get("tag")) or clean_tradier_str(
+            row.get("partner_id")
+        )
+        self.order_class = clean_tradier_str(row.get("class"), lower=True)
 
-        opt_sym = str(row.get("option_symbol") or "").strip().upper() or None
-        und_sym = str(row.get("symbol") or "").strip().upper() or None
+        opt_sym = clean_tradier_str(row.get("option_symbol"), upper=True)
+        und_sym = clean_tradier_str(row.get("symbol"), upper=True)
         self.option_symbol = opt_sym
         self.underlying_symbol = und_sym
         if str(self.asset_type or "STK").upper() == "OPT" and opt_sym:
@@ -159,11 +161,11 @@ class TradierOrderData(OrderData):
         else:
             self.order_symbol_name = opt_sym or und_sym or self.symbol_name
 
-        self.native_side = str(row.get("side") or "").strip().lower() or None
-        self.order_side = _normalize_side_display(row.get("side"))
-        self.order_type = str(row.get("type") or "").strip().upper() or None
+        self.native_side = clean_tradier_str(row.get("side"), lower=True)
+        self.order_side = _normalize_side_display(self.native_side)
+        self.order_type = clean_tradier_str(row.get("type"), upper=True)
         self.origin_order_type = self.order_class.upper() if self.order_class else None
-        self.order_time_in_force = str(row.get("duration") or "").strip().upper() or None
+        self.order_time_in_force = clean_tradier_str(row.get("duration"), upper=True)
 
         self.order_size = opt_decimal_float(row.get("quantity"))
         self.executed_qty = opt_decimal_float(row.get("exec_quantity"))
@@ -172,7 +174,7 @@ class TradierOrderData(OrderData):
         self.order_price = opt_decimal_float(row.get("price"))
         self.order_avg_price = opt_decimal_float(row.get("avg_fill_price"))
         self.stop_loss_trigger_price = opt_decimal_float(row.get("stop_price"))
-        self.reason_description = str(row.get("reason_description") or "").strip() or None
+        self.reason_description = clean_tradier_str(row.get("reason_description"))
         self.legs = _extract_legs(row)
 
         self.order_status = map_tradier_container_order_status(
@@ -180,7 +182,9 @@ class TradierOrderData(OrderData):
             is_cancel_ack=self._is_cancel_ack,
         )
         self.server_time = parse_epoch_seconds(
-            row.get("transaction_date") or row.get("create_date") or row.get("request_date")
+            clean_tradier_str(row.get("transaction_date"))
+            or clean_tradier_str(row.get("create_date"))
+            or clean_tradier_str(row.get("request_date"))
         )
         self.has_been_init_data = True
         return self

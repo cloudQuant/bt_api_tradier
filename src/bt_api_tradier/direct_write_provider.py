@@ -63,6 +63,7 @@ from bt_api_tradier.feeds.option import TradierRequestDataOption
 from bt_api_tradier.feeds.request_base import TradierRequestData
 from bt_api_tradier.feeds.stock import TradierRequestDataStock
 from bt_api_tradier.normalization import (
+    clean_tradier_str,
     derive_tradier_order_tag,
     map_tradier_duration,
     map_tradier_equity_side,
@@ -122,10 +123,7 @@ _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
 
 
 def _clean_id(raw: object) -> str | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    text = str(raw).strip()
-    return text if text and text.lower() != "null" else None
+    return clean_tradier_str(raw)
 
 
 def map_tradier_lifecycle_status(
@@ -227,10 +225,12 @@ def project_tradier_order_snapshot(
     elif isinstance(payload, Mapping):
         row = payload
 
+    opt_sym_val = clean_tradier_str(row.get("option_symbol"), upper=True)
+    und_sym_val = clean_tradier_str(row.get("symbol"), upper=True)
     raw_sym = (
-        str(row.get("option_symbol") or row.get("symbol") or "").strip().upper()
+        (opt_sym_val or und_sym_val or "")
         if codec.market_type == "OPT"
-        else str(row.get("symbol") or "").strip().upper()
+        else (und_sym_val or "")
     )
     canon_sym: str | None = None
     if raw_sym:
@@ -243,9 +243,9 @@ def project_tradier_order_snapshot(
 
     oid = _clean_id(row.get("id")) or _clean_id(fallback_order_id) or ""
     tag_val = _clean_id(row.get("tag")) or _clean_id(row.get("partner_id"))
-    eff_coid = client_order_id or tag_val
+    eff_coid = clean_tradier_str(client_order_id) or tag_val
 
-    native_side = str(row.get("side") or "").strip().lower()
+    native_side = clean_tradier_str(row.get("side"), lower=True) or ""
     if native_side.startswith("sell"):
         side = OrderSide.SELL
     elif native_side.startswith("buy"):
@@ -297,20 +297,29 @@ def project_tradier_order_snapshot(
         )
     )
 
-    ts_raw = row.get("transaction_date") or row.get("create_date") or row.get("request_date")
-    updated_at = (
-        parse_tradier_timestamp_utc(ts_raw) if ts_raw not in (None, "") else datetime.now(UTC)
+    ts_raw = (
+        clean_tradier_str(row.get("transaction_date"))
+        or clean_tradier_str(row.get("create_date"))
+        or clean_tradier_str(row.get("request_date"))
     )
+    updated_at = parse_tradier_timestamp_utc(ts_raw) if ts_raw is not None else datetime.now(UTC)
 
     extensions: dict[str, Any] = {"exchange": "TRADIER"}
-    if row.get("class"):
-        extensions["order_class"] = str(row["class"]).strip().lower()
-    eff_native_type = str(row.get("type") or fallback_native_order_type or "").strip().lower()
+    cls_clean = clean_tradier_str(row.get("class"), lower=True)
+    if cls_clean:
+        extensions["order_class"] = cls_clean
+    eff_native_type = (
+        clean_tradier_str(row.get("type"), lower=True)
+        or clean_tradier_str(fallback_native_order_type, lower=True)
+    )
     if eff_native_type:
         extensions["native_order_type"] = eff_native_type
     if native_side:
         extensions["tradier_side"] = native_side
-    eff_dur = str(row.get("duration") or fallback_duration or "").strip().lower()
+    eff_dur = (
+        clean_tradier_str(row.get("duration"), lower=True)
+        or clean_tradier_str(fallback_duration, lower=True)
+    )
     if eff_dur:
         extensions["duration"] = eff_dur
     if row.get("stop_price") not in (None, ""):
@@ -321,12 +330,13 @@ def project_tradier_order_snapshot(
         extensions["stop_price"] = str(fallback_stop_price)
     if tag_val:
         extensions["tag"] = tag_val
-    if row.get("reason_description"):
-        extensions["reason_description"] = str(row["reason_description"]).strip()
-    if row.get("option_symbol"):
-        extensions["option_symbol"] = str(row["option_symbol"]).strip().upper()
-    if row.get("symbol"):
-        extensions["underlying_symbol"] = str(row["symbol"]).strip().upper()
+    reason_clean = clean_tradier_str(row.get("reason_description"))
+    if reason_clean:
+        extensions["reason_description"] = reason_clean
+    if opt_sym_val:
+        extensions["option_symbol"] = opt_sym_val
+    if und_sym_val:
+        extensions["underlying_symbol"] = und_sym_val
 
     return OrderSnapshot(
         route=route,

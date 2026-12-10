@@ -34,7 +34,7 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
-from bt_api_tradier.normalization import to_decimal
+from bt_api_tradier.normalization import clean_tradier_str, to_decimal
 from bt_api_tradier.symbol_codec import is_occ_option_symbol
 
 __all__ = [
@@ -135,7 +135,11 @@ class TradierTickerData(TickerData):
             self.has_been_json_encoded = True
 
         row = extract_tradier_quote_row(self.ticker_data, target_symbol=self.symbol_name)
-        sym = str(row.get("symbol") or self.symbol_name or "").strip().upper()
+        sym = (
+            clean_tradier_str(row.get("symbol"), upper=True)
+            or clean_tradier_str(self.symbol_name, upper=True)
+            or ""
+        )
         self.ticker_symbol_name = sym or self.symbol_name
 
         mult = _resolve_size_multiplier(row, symbol_name=sym, asset_type=self.asset_type)
@@ -151,8 +155,8 @@ class TradierTickerData(TickerData):
         if raw_ask_sz is not None:
             self.ask_volume = float(to_decimal(raw_ask_sz, "0") * mult)
 
-        self.bid_exchange = str(row.get("bidexch") or "").strip() or None
-        self.ask_exchange = str(row.get("askexch") or "").strip() or None
+        self.bid_exchange = clean_tradier_str(row.get("bidexch"))
+        self.ask_exchange = clean_tradier_str(row.get("askexch"))
 
         raw_last = row.get("last") if row.get("last") is not None else row.get("price")
         self.last_price = opt_decimal_float(raw_last)

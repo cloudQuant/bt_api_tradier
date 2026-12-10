@@ -70,6 +70,7 @@ _TIMEFRAME_MAP: dict[str, tuple[Literal["timesales", "history"], str]] = {
 __all__ = [
     "build_tradier_opt_normalization_spec",
     "build_tradier_stk_normalization_spec",
+    "clean_tradier_str",
     "derive_tradier_order_tag",
     "infer_tradier_history_trade_side",
     "is_fill_after_cursor",
@@ -85,6 +86,25 @@ __all__ = [
     "validate_tradier_opt_quantity_unit",
     "validate_tradier_stk_quantity_unit",
 ]
+
+
+def clean_tradier_str(
+    value: Any,
+    *,
+    upper: bool = False,
+    lower: bool = False,
+) -> str | None:
+    """Return stripped text or `None` for `None`, `bool`, blank, or `'null'`/`'none'`."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"null", "none"}:
+        return None
+    if upper:
+        return text.upper()
+    if lower:
+        return text.lower()
+    return text
 
 
 def build_tradier_stk_normalization_spec() -> VenueNormalizationSpec:

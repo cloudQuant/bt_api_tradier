@@ -14,6 +14,7 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
+from bt_api_tradier.normalization import clean_tradier_str
 from bt_api_tradier.symbol_codec import is_occ_option_symbol, parse_occ_option_symbol
 
 __all__ = [
@@ -82,11 +83,17 @@ class TradierSymbolData(SymbolData):
             self.has_been_json_encoded = True
 
         row = _extract_security_row(self.symbol_data, target_symbol=self._target_symbol)
-        sym = str(row.get("symbol") or self._target_symbol or "").strip().upper()
+        sym = (
+            clean_tradier_str(row.get("symbol"), upper=True)
+            or clean_tradier_str(self._target_symbol, upper=True)
+            or ""
+        )
         self.symbol_name = sym
-        self.description = str(row.get("description") or "").strip() or None
-        self.listing_exchange = str(row.get("exchange") or row.get("exch") or "").strip() or None
-        sec_type = str(row.get("type") or "").strip().lower()
+        self.description = clean_tradier_str(row.get("description"))
+        self.listing_exchange = clean_tradier_str(row.get("exchange")) or clean_tradier_str(
+            row.get("exch")
+        )
+        sec_type = clean_tradier_str(row.get("type"), lower=True) or ""
         self.security_type = sec_type or None
 
         is_opt = (
@@ -97,16 +104,18 @@ class TradierSymbolData(SymbolData):
         if is_opt:
             self.asset_type = "OPT"
             parsed = parse_occ_option_symbol(sym) if is_occ_option_symbol(sym) else None
-            self.base_asset = str(
-                row.get("underlying") or row.get("root_symbol") or ""
-            ).strip().upper() or (parsed.underlying if parsed else sym)
+            self.base_asset = (
+                clean_tradier_str(row.get("underlying"), upper=True)
+                or clean_tradier_str(row.get("root_symbol"), upper=True)
+                or (parsed.underlying if parsed else sym)
+            )
             self.strike_price = opt_decimal_float(row.get("strike")) or (
                 float(parsed.strike) if parsed else None
             )
-            self.expiration_date = str(row.get("expiration_date") or "").strip() or (
+            self.expiration_date = clean_tradier_str(row.get("expiration_date")) or (
                 parsed.expiry if parsed else None
             )
-            raw_ot = str(row.get("option_type") or "").strip().lower()
+            raw_ot = clean_tradier_str(row.get("option_type"), lower=True) or ""
             if raw_ot in {"call", "put"}:
                 self.option_type = raw_ot
             elif parsed is not None:
