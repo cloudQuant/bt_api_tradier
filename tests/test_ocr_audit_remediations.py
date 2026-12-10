@@ -988,6 +988,52 @@ def test_ocr_08_async_rest_feed_high_level_endpoint_parity() -> None:
     asyncio.run(_exercise_async_endpoints())
 
 
+def test_ocr_09_pep562_lazy_exports_avoid_eager_heavy_imports() -> None:
+    import os
+    import subprocess
+    import sys
+
+    import pytest
+
+    import bt_api_tradier
+
+    assert len(bt_api_tradier.__all__) == 47
+    assert set(bt_api_tradier.__all__) == set(bt_api_tradier._EXPORT_MAP) | {"__version__"}
+    assert set(bt_api_tradier.__all__).issubset(set(dir(bt_api_tradier)))
+    with pytest.raises(AttributeError, match="has no attribute 'NonExistentTradierSymbol'"):
+        _ = bt_api_tradier.NonExistentTradierSymbol  # type: ignore[attr-defined]
+
+    probe_code = """
+import sys
+import bt_api_tradier
+
+assert bt_api_tradier.__version__ == "1.0.0"
+for heavy_mod in (
+    "bt_api_tradier.feeds.request_base",
+    "bt_api_tradier.live_route_driver",
+    "bt_api_tradier.direct_write_provider",
+    "bt_api_tradier.websocket",
+    "bt_api_tradier.containers",
+):
+    assert heavy_mod not in sys.modules, f"{heavy_mod} eagerly imported!"
+
+assert len(bt_api_tradier.__all__) == 47
+assert set(bt_api_tradier.__all__).issubset(set(dir(bt_api_tradier)))
+for export_name in bt_api_tradier.__all__:
+    resolved = getattr(bt_api_tradier, export_name)
+    assert resolved is not None, f"{export_name} resolved to None"
+    assert getattr(bt_api_tradier, export_name) is resolved
+"""
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", probe_code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+    )
+    assert proc.returncode == 0
+
+
 
 
 
