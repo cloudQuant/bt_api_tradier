@@ -1034,6 +1034,49 @@ for export_name in bt_api_tradier.__all__:
     assert proc.returncode == 0
 
 
+def test_ocr_10_readme_python_code_blocks_parse_and_reference_valid_exports() -> None:
+    import ast
+    import re
+    from pathlib import Path
+
+    import bt_api_tradier
+
+    repo_root = Path(__file__).resolve().parents[1]
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+
+    # Verify environment separation domains & rate limits are documented explicitly
+    assert "https://api.tradier.com/v1" in readme_text
+    assert "https://sandbox.tradier.com/v1" in readme_text
+    assert "120 req/min" in readme_text
+    assert "60 req/min" in readme_text
+
+    py_blocks = re.findall(r"```python\n(.*?)```", readme_text, flags=re.DOTALL)
+    assert len(py_blocks) >= 4
+
+    exported_names = set(bt_api_tradier.__all__)
+    referenced_exports: set[str] = set()
+    for block in py_blocks:
+        tree = ast.parse(block)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "bt_api_tradier":
+                for alias in node.names:
+                    assert alias.name in exported_names, (
+                        f"README imports {alias.name!r} not in bt_api_tradier.__all__"
+                    )
+                    referenced_exports.add(alias.name)
+                    assert getattr(bt_api_tradier, alias.name) is not None
+
+    assert {
+        "build_manifest",
+        "TradierLiveRouteDriver",
+        "TradierRequestDataStock",
+        "TradierRequestDataOption",
+        "TradierMarketStream",
+        "TradierAccountStream",
+        "format_occ_option_symbol",
+    }.issubset(referenced_exports)
+
+
 
 
 
