@@ -121,14 +121,18 @@ def build_default_tradier_rate_limiter(environment: TradierEnvironment = "sandbo
 def _fmt_price(val: Decimal | str | int | None) -> str | None:
     if val is None:
         return None
-    if isinstance(val, float):
-        raise TypeError("Tradier order prices forbid binary float; pass Decimal, int, or str")
+    if isinstance(val, float | bool):
+        raise TypeError(
+            "Tradier order prices forbid binary float or bool; pass Decimal, int, or str"
+        )
     return canonical_decimal_text(to_decimal(val, default=None))
 
 
 def _fmt_qty(val: Decimal | str | int) -> str:
-    if isinstance(val, float):
-        raise TypeError("Tradier order quantities forbid binary float; pass Decimal, int, or str")
+    if isinstance(val, float | bool):
+        raise TypeError(
+            "Tradier order quantities forbid binary float or bool; pass Decimal, int, or str"
+        )
     dec = to_decimal(val, default=None)
     if dec <= Decimal("0") or dec != dec.to_integral_value():
         raise ContractError(f"[TRADIER] Order quantity must be a positive integer, got {val!r}")

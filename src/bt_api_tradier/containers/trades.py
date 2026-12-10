@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 from bt_api_base.containers.trades.trade import TradeData
@@ -22,12 +23,29 @@ from bt_api_tradier.containers._helpers import (
     snapshot_payload,
     unwrap_tradier_items,
 )
-from bt_api_tradier.normalization import to_decimal
+from bt_api_tradier.normalization import infer_tradier_history_trade_side, to_decimal
 
 __all__ = [
     "TradierTradeData",
     "extract_tradier_history_trade_rows",
 ]
+
+_NON_EXEC_OPTION_EVENT_TYPES: frozenset[str] = frozenset(
+    {"expiration", "expired", "assignment", "exercise"}
+)
+
+
+def _is_non_execution_option_event(ev: Mapping[str, Any]) -> bool:
+    if str(ev.get("type") or "").strip().lower() != "option":
+        return False
+    opt = ev.get("option")
+    if not isinstance(opt, Mapping):
+        return False
+    opt_kind = str(opt.get("option_type") or opt.get("trade_type") or "").strip().lower()
+    px = to_decimal(opt.get("price") if opt.get("price") is not None else ev.get("price"), "0")
+    return px <= Decimal("0") and (
+        opt_kind in _NON_EXEC_OPTION_EVENT_TYPES or opt.get("price") in (None, "", 0, 0.0)
+    )
 
 
 def extract_tradier_history_trade_rows(raw: Any) -> tuple[Mapping[str, Any], ...]:
@@ -38,8 +56,11 @@ def extract_tradier_history_trade_rows(raw: Any) -> tuple[Mapping[str, Any], ...
             return tuple(
                 ev
                 for ev in events
-                if str(ev.get("type") or "").strip().lower() in {"trade", "option"}
-                or isinstance(ev.get("trade"), Mapping)
+                if (
+                    str(ev.get("type") or "").strip().lower() in {"trade", "option"}
+                    or isinstance(ev.get("trade"), Mapping)
+                )
+                and not _is_non_execution_option_event(ev)
             )
         if "gainloss" in raw:
             return unwrap_tradier_items(raw, outer_key="gainloss", inner_key="closed_position")
@@ -108,7 +129,13 @@ class TradierTradeData(TradeData):
         )
         sub: Mapping[str, Any] = sub_raw if isinstance(sub_raw, Mapping) else {}
 
-        sym = str(sub.get("symbol") or row.get("symbol") or self.symbol_name or "").strip().upper()
+        sym = str(
+            sub.get("option_symbol")
+            or sub.get("symbol")
+            or row.get("symbol")
+            or self.symbol_name
+            or ""
+        ).strip().upper()
         self.trade_symbol_name = sym
         self.trade_id = _stable_trade_id(row, sub) if row else None
         self.order_id = str(row.get("order_id") or sub.get("order_id") or "").strip() or None
@@ -124,13 +151,16 @@ class TradierTradeData(TradeData):
         self.trade_volume = float(abs(qty_dec)) if qty_val is not None else None
 
         amt_dec = to_decimal(row.get("amount"), "0")
-        desc = str(sub.get("description") or row.get("description") or "").lower()
-        if "sell" in desc or qty_dec < 0 or (amt_dec > 0 and "buy" not in desc and sub):
-            self.trade_side = "SELL"
-        elif "buy" in desc or qty_dec > 0 or amt_dec < 0:
-            self.trade_side = "BUY"
-        else:
-            self.trade_side = None
+        ttype_raw = str(sub.get("trade_type") or row.get("type") or "")
+        desc_raw = str(sub.get("description") or row.get("description") or "")
+        inferred = infer_tradier_history_trade_side(
+            raw_qty=qty_dec,
+            amount=amt_dec,
+            trade_type=ttype_raw,
+            description=desc_raw,
+            has_sub=bool(sub),
+        )
+        self.trade_side = inferred.value if inferred is not None else None
 
         self.trade_type = (
             str(sub.get("trade_type") or row.get("type") or "").strip().upper() or None

@@ -433,12 +433,14 @@ class TradierMarketStream(MarketStreamPort):
                     bids = (
                         ((state["bid_price"], state["bid_size"] or Decimal("0")),)
                         if state["bid_price"] is not None
+                        and state["bid_price"] > Decimal("0")
                         and (state["bid_size"] or Decimal("0")) > Decimal("0")
                         else ()
                     )
                     asks = (
                         ((state["ask_price"], state["ask_size"] or Decimal("0")),)
                         if state["ask_price"] is not None
+                        and state["ask_price"] > Decimal("0")
                         and (state["ask_size"] or Decimal("0")) > Decimal("0")
                         else ()
                     )

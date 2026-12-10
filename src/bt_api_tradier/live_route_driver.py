@@ -94,6 +94,7 @@ from bt_api_tradier.feeds.request_base import TradierRequestData
 from bt_api_tradier.feeds.stock import TradierRequestDataStock
 from bt_api_tradier.instrument_rules import project_tradier_instrument_rules
 from bt_api_tradier.normalization import (
+    infer_tradier_history_trade_side,
     is_fill_after_cursor,
     parse_tradier_fills_cursor,
     parse_tradier_timestamp_utc,
@@ -1079,19 +1080,35 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     canon = self.canonical_symbol(raw_sym)
                 except ContractError:
                     continue
-                qty = abs(to_decimal(sub.get("quantity") or row.get("quantity"), "0"))
-                px = to_decimal(sub.get("price") or row.get("price"), "0")
+                raw_q_val = (
+                    sub.get("quantity") if sub.get("quantity") is not None else row.get("quantity")
+                )
+                raw_qty = to_decimal(raw_q_val, "0")
+                qty = abs(raw_qty)
+                px_val = sub.get("price") if sub.get("price") is not None else row.get("price")
+                px = to_decimal(px_val, "0")
                 if qty <= Decimal("0") or px <= Decimal("0"):
                     continue
-                comm = abs(to_decimal(sub.get("commission") or row.get("commission"), "0"))
+                comm_val = (
+                    sub.get("commission")
+                    if sub.get("commission") is not None
+                    else row.get("commission")
+                )
+                comm = abs(to_decimal(comm_val, "0"))
                 ts_utc = parse_tradier_timestamp_utc(row.get("date"))
                 exec_ms = int(ts_utc.timestamp() * 1000)
                 amt = to_decimal(row.get("amount"), "0")
-                ttype = str(sub.get("trade_type") or row.get("type") or "").strip().lower()
+                ttype = str(sub.get("trade_type") or row.get("type") or "")
+                desc = str(sub.get("description") or row.get("description") or "")
                 side = (
-                    OrderSide.SELL
-                    if ("sell" in ttype or (amt > Decimal("0") and "buy" not in ttype))
-                    else OrderSide.BUY
+                    infer_tradier_history_trade_side(
+                        raw_qty=raw_qty,
+                        amount=amt,
+                        trade_type=ttype,
+                        description=desc,
+                        has_sub=bool(sub),
+                    )
+                    or OrderSide.BUY
                 )
                 fid = str(row.get("id") or f"TRD-{exec_ms}-{canon}-{side.value}-{idx:04d}")
                 if not is_fill_after_cursor(

@@ -71,6 +71,7 @@ __all__ = [
     "build_tradier_opt_normalization_spec",
     "build_tradier_stk_normalization_spec",
     "derive_tradier_order_tag",
+    "infer_tradier_history_trade_side",
     "is_fill_after_cursor",
     "map_tradier_duration",
     "map_tradier_equity_side",
@@ -163,6 +164,8 @@ def resolve_order_quantity_int(
     market_type: str,
 ) -> int:
     """Convert `OrderRequest.quantity` into whole integer shares (`STK`) or contracts (`OPT`)."""
+    if isinstance(request.quantity, bool):
+        raise TypeError("Tradier order quantities forbid bool; pass Decimal")
     mt = market_type.strip().upper()
     qty = request.quantity
     if qty <= Decimal("0"):
@@ -340,37 +343,93 @@ def resolve_tradier_bar_endpoint(
     return _TIMEFRAME_MAP[key]
 
 
+def infer_tradier_history_trade_side(
+    *,
+    raw_qty: Decimal,
+    amount: Decimal,
+    trade_type: str = "",
+    description: str = "",
+    has_sub: bool = True,
+) -> OrderSide | None:
+    """Infer execution side (`BUY` vs `SELL`) from Tradier `/history` event fields.
+
+    Checks explicit side tokens (`sell`/`sold` vs `buy`/`bought`) and signed `quantity` BEFORE
+    `amount` cashflow sign so low-premium closing sales whose commission exceeds gross proceeds
+    (e.g. `quantity=-1, price=0.01, commission=1.30, amount=-0.30`) are NEVER inverted to `BUY`.
+    """
+    tt = trade_type.strip().lower()
+    desc = description.strip().lower()
+    combined = f"{tt} {desc}"
+    has_sell_kw = any(tok in combined for tok in ("sell", "sold", "short"))
+    has_buy_kw = any(tok in combined for tok in ("buy", "bought", "cover"))
+
+    if has_sell_kw and not has_buy_kw:
+        return OrderSide.SELL
+    if has_buy_kw and not has_sell_kw:
+        return OrderSide.BUY
+    if raw_qty < Decimal("0"):
+        return OrderSide.SELL
+    if raw_qty > Decimal("0"):
+        if amount > Decimal("0") and has_sub:
+            return OrderSide.SELL
+        return OrderSide.BUY
+    if amount > Decimal("0") and has_sub:
+        return OrderSide.SELL
+    if amount < Decimal("0"):
+        return OrderSide.BUY
+    return None
+
+
+def _epoch_decimal_to_utc(dec: Decimal) -> datetime:
+    if not dec.is_finite() or dec <= Decimal("0"):
+        return datetime.now(UTC)
+    if dec >= Decimal("1e17"):
+        sec_dec = dec / Decimal("1e9")
+    elif dec >= Decimal("1e14"):
+        sec_dec = dec / Decimal("1e6")
+    elif dec >= Decimal("1e11"):
+        sec_dec = dec / Decimal("1e3")
+    else:
+        sec_dec = dec
+    try:
+        return datetime.fromtimestamp(float(sec_dec), tz=UTC)
+    except (OverflowError, ValueError, OSError):
+        return datetime.now(UTC)
+
+
 def parse_tradier_timestamp_utc(raw_ts: Any) -> datetime:
-    """Parse Tradier epoch ms/sec, ISO-8601, or `YYYY-MM-DD` into UTC `datetime`."""
+    """Parse Tradier epoch ns/us/ms/sec, ISO-8601, or `YYYY-MM-DD`/`date` into UTC `datetime`."""
     if isinstance(raw_ts, datetime):
         return raw_ts.astimezone(UTC) if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
     if isinstance(raw_ts, date):
-        dt_ny = datetime(raw_ts.year, raw_ts.month, raw_ts.day, 0, 0, tzinfo=_NY_TZ)
-        return dt_ny.astimezone(UTC)
+        return datetime(raw_ts.year, raw_ts.month, raw_ts.day, 0, 0, tzinfo=UTC)
     if raw_ts is None or isinstance(raw_ts, bool):
         return datetime.now(UTC)
 
-    if isinstance(raw_ts, (int, float, Decimal)):
-        val = float(raw_ts)
-        if val <= 0:
+    if isinstance(raw_ts, int | float | Decimal):
+        try:
+            dec = raw_ts if isinstance(raw_ts, Decimal) else Decimal(str(raw_ts))
+        except InvalidOperation:
             return datetime.now(UTC)
-        # Epoch ms (> 1e11) vs epoch seconds
-        sec = val / 1000.0 if val >= 1e11 else val
-        return datetime.fromtimestamp(sec, tz=UTC)
+        return _epoch_decimal_to_utc(dec)
 
     text = str(raw_ts).strip()
     if not text or text.lower() == "null":
         return datetime.now(UTC)
 
-    if text.isdigit():
-        num = int(text)
-        sec = num / 1000.0 if num >= 10**11 else float(num)
-        return datetime.fromtimestamp(sec, tz=UTC)
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):
+        try:
+            return _epoch_decimal_to_utc(Decimal(text))
+        except InvalidOperation:
+            return datetime.now(UTC)
 
     # YYYY-MM-DD date string from /markets/history
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         parts = [int(p) for p in text.split("-")]
-        return datetime(parts[0], parts[1], parts[2], 0, 0, tzinfo=UTC)
+        try:
+            return datetime(parts[0], parts[1], parts[2], 0, 0, tzinfo=UTC)
+        except ValueError:
+            return datetime.now(UTC)
 
     # ISO-8601 (Tradier uses e.g. `2026-10-02T13:45:06.213Z` or `2026-10-02T09:30:00` NY local)
     iso_norm = text.replace("Z", "+00:00")

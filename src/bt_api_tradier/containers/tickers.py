@@ -216,10 +216,27 @@ class TradierTickerData(TickerData):
         mult = _resolve_size_multiplier(row, symbol_name=sym, asset_type=self.asset_type)
 
         def _pos_px(val: Any) -> Decimal | None:
-            if val is None or str(val).strip() in {"", "null", "None"}:
+            if val is None or isinstance(val, bool) or str(val).strip() in {"", "null", "None"}:
                 return None
             dec = to_decimal(val, "0")
             return dec if dec > Decimal("0") else None
+
+        raw_last = row.get("last") if row.get("last") is not None else row.get("price")
+        last_px = _pos_px(raw_last)
+        ask_px = _pos_px(row.get("ask"))
+
+        raw_bid = row.get("bid")
+        bid_px: Decimal | None = None
+        if (
+            raw_bid is not None
+            and not isinstance(raw_bid, bool)
+            and str(raw_bid).strip() not in {"", "null", "None"}
+        ):
+            bid_dec = to_decimal(raw_bid, "-1")
+            if bid_dec > Decimal("0") or (
+                bid_dec == Decimal("0") and (ask_px is not None or last_px is not None)
+            ):
+                bid_px = bid_dec
 
         raw_bid_sz = row.get("bidsize") if row.get("bidsize") is not None else row.get("bidsz")
         raw_ask_sz = row.get("asksize") if row.get("asksize") is not None else row.get("asksz")
@@ -233,12 +250,11 @@ class TradierTickerData(TickerData):
             if raw_ask_sz is not None and to_decimal(raw_ask_sz, "0") > Decimal("0")
             else None
         )
-        raw_last = row.get("last") if row.get("last") is not None else row.get("price")
 
         return {
-            "last_price": _pos_px(raw_last),
-            "bid_price": _pos_px(row.get("bid")),
-            "ask_price": _pos_px(row.get("ask")),
+            "last_price": last_px,
+            "bid_price": bid_px,
+            "ask_price": ask_px,
             "bid_size": bid_sz,
             "ask_size": ask_sz,
             "open": _pos_px(row.get("open")),
