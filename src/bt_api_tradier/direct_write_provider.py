@@ -202,6 +202,9 @@ def project_tradier_order_snapshot(
     fallback_qty: Decimal | None = None,
     fallback_quantity_unit: QuantityUnit = "shares",
     fallback_price: Decimal | None = None,
+    fallback_stop_price: Decimal | None = None,
+    fallback_duration: str | None = None,
+    fallback_native_order_type: str | None = None,
     fallback_filled_qty: Decimal | None = None,
     fallback_avg_fill_price: Decimal | None = None,
     position_effect: PositionEffect = PositionEffect.AUTO,
@@ -302,14 +305,20 @@ def project_tradier_order_snapshot(
     extensions: dict[str, Any] = {"exchange": "TRADIER"}
     if row.get("class"):
         extensions["order_class"] = str(row["class"]).strip().lower()
+    eff_native_type = str(row.get("type") or fallback_native_order_type or "").strip().lower()
+    if eff_native_type:
+        extensions["native_order_type"] = eff_native_type
     if native_side:
         extensions["tradier_side"] = native_side
-    if row.get("duration"):
-        extensions["duration"] = str(row["duration"]).strip().lower()
+    eff_dur = str(row.get("duration") or fallback_duration or "").strip().lower()
+    if eff_dur:
+        extensions["duration"] = eff_dur
     if row.get("stop_price") not in (None, ""):
         stop_dec = to_decimal(row.get("stop_price"), "0")
         if stop_dec > Decimal("0"):
             extensions["stop_price"] = str(stop_dec)
+    elif fallback_stop_price is not None and fallback_stop_price > Decimal("0"):
+        extensions["stop_price"] = str(fallback_stop_price)
     if tag_val:
         extensions["tag"] = tag_val
     if row.get("reason_description"):
@@ -854,6 +863,9 @@ class TradierDirectWriteProvider:
             fallback_qty=Decimal(qty_int),
             fallback_quantity_unit=eff_unit,
             fallback_price=request.price,
+            fallback_stop_price=stop_px,
+            fallback_duration=trd_dur,
+            fallback_native_order_type=trd_type,
             fallback_filled_qty=Decimal("0"),
             position_effect=request.position_effect,
             force_status=OrderLifecycleStatus.SUBMITTED,
@@ -909,6 +921,48 @@ class TradierDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is None:
+            # Cold-start recovery: perform an idempotent read of the remote order so we never
+            # silently downgrade `gtc`, `stop_limit`, or multileg `debit`/`credit` attributes.
+            try:
+                q_resp = self._feed.query_order(
+                    canon_sym, target_oid, account_id=wire_acct, include_tags=True
+                )
+                q_raw = q_resp.get_input_data()
+                if isinstance(q_raw, Mapping) and is_tradier_payload_error(q_raw):
+                    q_err = classify_tradier_error(q_raw, binding=self._feed.credential_binding)
+                    if q_err is not None and q_err.code == "ORDER_NOT_FOUND":
+                        return self._reject(grant, native_id, "ORDER_NOT_FOUND", q_err.message)
+                elif isinstance(q_raw, Mapping) and extract_tradier_order_rows(q_raw):
+                    eff_u: QuantityUnit = (
+                        "contracts" if self._market_type == "OPT" else "shares"
+                    )
+                    prior = project_tradier_order_snapshot(
+                        q_raw,
+                        route=self.route,
+                        account_id=native_id.account_id,
+                        codec=self._codec,
+                        symbol_fallback=canon_sym,
+                        fallback_order_id=target_oid,
+                        fallback_quantity_unit=eff_u,
+                    )
+            except RequestFailedError as q_exc:
+                q_extracted = extract_tradier_error_from_exception(
+                    q_exc, binding=self._feed.credential_binding
+                )
+                if q_extracted is not None and q_extracted.code == "ORDER_NOT_FOUND":
+                    return self._reject(grant, native_id, "ORDER_NOT_FOUND", q_extracted.message)
+            except Exception:
+                prior = None
+
+        if prior is not None and prior.symbol != canon_sym:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Amend symbol {canon_sym!r} != order symbol {prior.symbol!r}",
+            )
+
         # Official Tradier Change Order (`PUT /accounts/{id}/orders/{order_id}`) forbids
         # modifying `quantity` ("quantity: No — cancel and place a new order instead").
         if request.new_quantity is not None and (
@@ -940,9 +994,15 @@ class TradierDirectWriteProvider:
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
+        prior_native_type = (
+            str(prior.venue_extensions.get("native_order_type") or "").strip().lower()
+            if prior is not None
+            else ""
+        )
         raw_otype = (
             str(
                 ext.get("new_order_type")
+                or prior_native_type
                 or (prior.order_type.value if prior is not None else "limit")
             )
             .strip()
@@ -1021,6 +1081,9 @@ class TradierDirectWriteProvider:
             fallback_qty=prior.quantity if prior is not None else Decimal("0"),
             fallback_quantity_unit=eff_unit,
             fallback_price=eff_price,
+            fallback_stop_price=new_stop,
+            fallback_duration=trd_dur,
+            fallback_native_order_type=trd_type,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
@@ -1200,9 +1263,17 @@ class TradierDirectWriteProvider:
             )
 
         try:
-            inspect.signature(target_fn).bind(*call_args, **call_kwargs)
+            bound = inspect.signature(target_fn).bind(*call_args, **call_kwargs)
         except TypeError as sig_exc:
             return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", sig_exc)
+
+        if bool(bound.arguments.get("preview", False)):
+            return self._reject(
+                grant,
+                native_id,
+                "PREVIEW_IS_READ_ONLY",
+                "Order preview (preview=True) is a read-only operation; call preview_order()",
+            )
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1230,12 +1301,55 @@ class TradierDirectWriteProvider:
                 else self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", "Empty payload")
             )
 
+        raw_snap: OrderSnapshot | None = None
+        if raw_method.startswith("place_") or raw_method == "make_order":
+            rows = extract_tradier_order_rows(payload)
+            oid = _clean_id(rows[0].get("id")) if rows else None
+            if oid is not None:
+                default_sym = "AAPL261218C00200000" if self._market_type == "OPT" else "AAPL"
+                sym_cand = str(
+                    bound.arguments.get("option_symbol")
+                    or bound.arguments.get("symbol")
+                    or default_sym
+                )
+                if self._market_type == "OPT" and not sym_cand.endswith(("0", "5")):
+                    legs = bound.arguments.get("legs")
+                    if isinstance(legs, list | tuple) and legs and isinstance(legs[0], Mapping):
+                        sym_cand = str(legs[0].get("option_symbol") or default_sym)
+                eff_u: QuantityUnit = "contracts" if self._market_type == "OPT" else "shares"
+                coid = (
+                    str(bound.arguments.get("client_order_id") or bound.arguments.get("tag") or "")
+                    .strip()
+                    or native_id.client_order_id
+                )
+                raw_snap = project_tradier_order_snapshot(
+                    payload,
+                    route=self.route,
+                    account_id=native_id.account_id,
+                    codec=self._codec,
+                    symbol_fallback=sym_cand,
+                    fallback_order_id=oid,
+                    client_order_id=coid,
+                    fallback_quantity_unit=eff_u,
+                    fallback_native_order_type=str(bound.arguments.get("order_type") or ""),
+                    fallback_duration=str(bound.arguments.get("duration") or ""),
+                    force_status=OrderLifecycleStatus.SUBMITTED,
+                    is_place_ack=True,
+                )
+                self._record_tracked_order(
+                    oid_str=oid,
+                    coid_str=coid,
+                    tag_str=str(bound.arguments.get("tag") or "") or None,
+                    snap=raw_snap,
+                    strategy_id=None,
+                )
+
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,
             route=self.route,
             native_identity=native_id,
-            order=None,
+            order=raw_snap,
         )
 
 

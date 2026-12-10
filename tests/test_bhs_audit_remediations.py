@@ -131,3 +131,128 @@ def test_bhs_02_secret_kv_redaction_oauth_state_constant_time_and_session_gen_sy
         assert writer.current_session_generation() == 3
     finally:
         feed.disconnect()
+
+
+def test_bhs_03_cold_start_amend_preserves_gtc_blocks_preview_and_validates_kwargs() -> None:
+    from decimal import Decimal
+    from urllib.parse import parse_qs
+
+    from bt_api_base.contracts.models import AmendOrderRequest, OrderLifecycleStatus
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_tradier.direct_write_provider import TradierDirectWriteProvider
+
+    def _mk_grant(
+        w: TradierDirectWriteProvider, intent_id: str, coid: str | None = None
+    ) -> WriteAdmissionGrant:
+        nat = w.reserve_native_identity(account_id="VA00001234", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=intent_id,
+            route=w.route,
+            session_generation=w.current_session_generation(),
+            native_identity=nat,
+        )
+
+    opt_reqs: list[httpx.Request] = []
+    opt_feed = build_mock_feed(market_type="OPT", recorded_requests=opt_reqs)
+    opt_writer = TradierDirectWriteProvider(opt_feed, route="TRADIER___OPT")
+    try:
+        # 1. Cold-start amend (fresh writer with empty LRU cache) queries `GET /orders/9100002`
+        # and preserves `duration="gtc"`, `quantity=2`, `filled_quantity=1`, and symbol check!
+        bad_sym_out = opt_writer.send_single_write(
+            _mk_grant(opt_writer, "bhs03-sym-mismatch"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="MSFT261218C00400000",
+                order_id="9100002",
+                new_price=Decimal("32.00"),
+            ),
+        )
+        assert bad_sym_out.status == WriteStatus.DEFINITE_REJECT
+        assert bad_sym_out.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        ok_amend = opt_writer.send_single_write(
+            _mk_grant(opt_writer, "bhs03-cold-amend"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="AAPL261218C00200000",
+                order_id="9100002",
+                new_price=Decimal("32.25"),
+            ),
+        )
+        assert ok_amend.status == WriteStatus.SENT
+        assert ok_amend.order is not None
+        assert ok_amend.order.quantity == Decimal("2")
+        assert ok_amend.order.filled_quantity == Decimal("1")
+        assert ok_amend.order.status == OrderLifecycleStatus.PARTIALLY_FILLED
+        assert ok_amend.order.venue_extensions["duration"] == "gtc"
+        put_reqs = [r for r in opt_reqs if r.method == "PUT"]
+        assert len(put_reqs) == 1
+        put_form = parse_qs(put_reqs[0].content.decode("utf-8"))
+        assert put_form["duration"] == ["gtc"]
+        assert put_form["type"] == ["limit"]
+        assert put_form["price"] == ["32.25"]
+
+        # 2. `raw:place_option_order` rejects `preview=True` (`PREVIEW_IS_READ_ONLY`)
+        prev_rej = opt_writer.send_single_write(
+            _mk_grant(opt_writer, "bhs03-preview-rej"),
+            "raw:place_option_order",
+            {
+                "option_symbol": "AAPL261218C00200000",
+                "side": "buy_to_open",
+                "quantity": 1,
+                "order_type": "limit",
+                "price": Decimal("31.50"),
+                "preview": True,
+            },
+        )
+        assert prev_rej.status == WriteStatus.DEFINITE_REJECT
+        assert prev_rej.error_code == "PREVIEW_IS_READ_ONLY"
+
+        # 3. `raw:place_multileg_order` projects and tracks `OrderSnapshot`
+        ml_out = opt_writer.send_single_write(
+            _mk_grant(opt_writer, "bhs03-multileg", coid="TRD-ML-001"),
+            "raw:place_multileg_order",
+            {
+                "symbol": "AAPL",
+                "order_type": "debit",
+                "duration": "gtc",
+                "price": Decimal("2.15"),
+                "tag": "TRD-ML-001",
+                "legs": [
+                    {
+                        "option_symbol": "AAPL261218C00200000",
+                        "side": "buy_to_open",
+                        "quantity": 1,
+                    },
+                    {
+                        "option_symbol": "AAPL261218C00210000",
+                        "side": "sell_to_open",
+                        "quantity": 1,
+                    },
+                ],
+            },
+        )
+        assert ml_out.status == WriteStatus.SENT
+        assert ml_out.order is not None
+        assert ml_out.order.order_id == "9100099"
+        assert ml_out.order.venue_extensions["native_order_type"] == "debit"
+        assert ml_out.order.venue_extensions["duration"] == "gtc"
+        assert opt_writer.lookup_venue_order_id("TRD-ML-001", account_id="VA00001234") == "9100099"
+
+        # 4. `make_order` forwards `stop_price` + `underlying` and rejects unknown kwargs
+        with pytest.raises(ContractError):
+            opt_feed.make_order("AAPL261218C00200000", 1, Decimal("31.0"), typo_flag=True)
+        opt_feed.make_order(
+            "AAPL261218C00200000",
+            1,
+            Decimal("30.00"),
+            order_type="stop_limit",
+            stop_price=Decimal("30.50"),
+            underlying="AAPL",
+        )
+        last_post_form = parse_qs(opt_reqs[-1].content.decode("utf-8"))
+        assert last_post_form["stop"] == ["30.5"]
+        assert last_post_form["symbol"] == ["AAPL"]
+    finally:
+        opt_feed.disconnect()

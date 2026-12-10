@@ -1417,10 +1417,17 @@ class TradierRequestData(Feed, RestFeedMixin):
         sym_str = str(symbol or "").strip().upper()
         raw_side = str(kwargs.pop("side", "buy")).strip().lower()
         duration = str(kwargs.pop("duration", "day")).strip().lower()
-        stop = kwargs.pop("stop", None)
+        stop_arg = kwargs.pop("stop", None)
+        stop_px_arg = kwargs.pop("stop_price", None)
+        stop = stop_arg if stop_arg is not None else stop_px_arg
         acct = kwargs.pop("account_id", None)
         preview = bool(kwargs.pop("preview", False))
         tag = kwargs.pop("tag", None)
+        underlying = kwargs.pop("underlying", None)
+        if kwargs:
+            raise ContractError(
+                f"[TRADIER] Unsupported make_order keyword arguments: {sorted(kwargs)}"
+            )
 
         is_close = str(offset or "open").strip().lower() in {
             "close",
@@ -1442,6 +1449,7 @@ class TradierRequestData(Feed, RestFeedMixin):
                 duration=duration,
                 price=price,
                 stop=stop,
+                underlying=underlying,
                 tag=tag,
                 preview=preview,
                 account_id=acct,
