@@ -404,3 +404,195 @@ def test_bhs_04_fill_side_zero_bid_option_bool_qty_and_microsecond_timestamp() -
     assert parse_tradier_timestamp_utc(date(2026, 12, 8)) == parse_tradier_timestamp_utc(
         "2026-12-08"
     )
+
+
+def test_bhs_05_local_paper_short_liability_close_guard_market_cash_stop_and_cross_sym() -> None:
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        PositionEffect,
+        TickerSnapshot,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_tradier.live_route_driver import TradierLiveRouteDriver
+    from bt_api_tradier.manifest import build_manifest
+
+    @dataclass
+    class _Cfg:
+        account_id: str = "VA00001234"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(
+            default_factory=lambda: {"initial_equity_usd": "20000"}
+        )
+
+    def _g(
+        drv: TradierLiveRouteDriver, intent_id: str, coid: str | None = None
+    ) -> WriteAdmissionGrant:
+        nat = drv.reserve_native_identity(account_id="VA00001234", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=intent_id,
+            route=drv.descriptor.route_key,
+            session_generation=drv.current_session_generation(),
+            native_identity=nat,
+        )
+
+    manifest = build_manifest()
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___STK"],
+        route_config=_Cfg(),
+    ) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="TRADIER___STK",
+                symbol="AAPL",
+                last_price=Decimal("200.00"),
+                bid_price=Decimal("200.00"),
+                ask_price=Decimal("200.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # 1. `sell` without LONG position MUST reject (`INVALID_POSITION_CLOSE`)
+        bad_sell = drv.send_single_write(
+            _g(drv, "bhs05-bad-sell"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_sell.status == WriteStatus.DEFINITE_REJECT
+        assert bad_sell.error_code == "INVALID_POSITION_CLOSE"
+
+        # 2. `MARKET` BUY exceeding buying power ($20,000) MUST reject (`INSUFFICIENT_BUYING_POWER`)
+        bad_mkt_buy = drv.send_single_write(
+            _g(drv, "bhs05-bad-mkt-buy"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("150"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_mkt_buy.status == WriteStatus.DEFINITE_REJECT
+        assert bad_mkt_buy.error_code == "INSUFFICIENT_BUYING_POWER"
+
+        # 3. `sell_short` 100 AAPL @ $200: equity stays $20,000 (NEVER inflates to $40,000!),
+        # drops to $19,000 @ $210, rises to $21,000 @ $190, and `buy_to_cover` realizes +$1,000!
+        short_out = drv.send_single_write(
+            _g(drv, "bhs05-short-open"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                position_effect=PositionEffect.OPEN,
+                venue_extensions={"short": True},
+            ),
+        )
+        assert short_out.status == WriteStatus.SENT
+        assert short_out.order is not None
+        assert short_out.order.status == OrderLifecycleStatus.FILLED
+        assert drv.get_account_summary("VA00001234").equity == Decimal("20000.00")
+
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="TRADIER___STK",
+                symbol="AAPL",
+                last_price=Decimal("190.00"),
+                bid_price=Decimal("190.00"),
+                ask_price=Decimal("190.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        assert drv.get_account_summary("VA00001234").equity == Decimal("21000.00")
+        pos_short = drv.fetch_positions("VA00001234")[0]
+        assert pos_short.position_side == "SHORT"
+        assert pos_short.unrealized_pnl == Decimal("1000.00")
+
+        cover_out = drv.send_single_write(
+            _g(drv, "bhs05-cover"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                position_effect=PositionEffect.CLOSE,
+            ),
+        )
+        assert cover_out.status == WriteStatus.SENT
+        assert drv.fetch_positions("VA00001234") == ()
+        assert drv.fetch_balances("VA00001234")[0].available == Decimal("21000.00")
+        assert drv.get_account_summary("VA00001234").equity == Decimal("21000.00")
+
+        # 4. `STOP_MARKET` BUY @ stop=$195 stays OPEN at $190, rejects cross-symbol cancel/amend,
+        # and triggers+fills when ticker reaches $196!
+        stop_out = drv.send_single_write(
+            _g(drv, "bhs05-stop-buy", coid="P-STOP-1"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("195.00"),
+                client_order_id="P-STOP-1",
+            ),
+        )
+        assert stop_out.status == WriteStatus.SENT
+        assert stop_out.order is not None
+        assert stop_out.order.status == OrderLifecycleStatus.OPEN
+
+        cross_cancel = drv.send_single_write(
+            _g(drv, "bhs05-cross-cancel"),
+            "cancel_order",
+            CancelOrderRequest(symbol="MSFT", client_order_id="P-STOP-1"),
+        )
+        assert cross_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert cross_cancel.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        cross_amend = drv.send_single_write(
+            _g(drv, "bhs05-cross-amend"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="MSFT", client_order_id="P-STOP-1", new_price=Decimal("196.00")
+            ),
+        )
+        assert cross_amend.status == WriteStatus.DEFINITE_REJECT
+        assert cross_amend.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="TRADIER___STK",
+                symbol="AAPL",
+                last_price=Decimal("196.00"),
+                bid_price=Decimal("195.90"),
+                ask_price=Decimal("196.10"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        filled_stop = drv.get_order("VA00001234", "AAPL", client_order_id="P-STOP-1")
+        assert filled_stop is not None
+        assert filled_stop.status == OrderLifecycleStatus.FILLED
+        assert filled_stop.avg_fill_price == Decimal("196.10")

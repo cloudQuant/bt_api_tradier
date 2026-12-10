@@ -271,6 +271,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_escrow: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
@@ -472,6 +473,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
         with self._lock:
             self._paper_positions.clear()
+            self._paper_short_escrow.clear()
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
@@ -855,12 +857,60 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             ),
         )
 
+    def _mark_paper_position_locked(self, p: PositionSnapshot) -> PositionSnapshot:
+        tk = self._tickers.get(p.symbol)
+        mark_px = (
+            (tk.last_price or tk.bid_price or tk.ask_price)
+            if tk is not None
+            else (p.mark_price or p.avg_entry_price)
+        )
+        if mark_px is None or mark_px <= Decimal("0"):
+            return p
+        mult = self._paper_multiplier(p.symbol)
+        upnl = Decimal("0")
+        if p.avg_entry_price is not None and p.avg_entry_price > Decimal("0"):
+            diff = (
+                (mark_px - p.avg_entry_price)
+                if p.position_side != "SHORT"
+                else (p.avg_entry_price - mark_px)
+            )
+            upnl = (diff * p.quantity * mult).quantize(Decimal("0.01"))
+        return PositionSnapshot(
+            route=p.route,
+            account_id=p.account_id,
+            symbol=p.symbol,
+            position_side=p.position_side,
+            quantity=p.quantity,
+            quantity_unit=p.quantity_unit,
+            avg_entry_price=p.avg_entry_price,
+            mark_price=mark_px,
+            unrealized_pnl=upnl,
+            strategy_id=p.strategy_id,
+            observed_at_utc=tk.observed_at_utc if tk is not None else p.observed_at_utc,
+            venue_extensions=dict(p.venue_extensions),
+        )
+
     def get_account_summary(self, account_id: str) -> AccountSummary:
         self._ensure_open()
         balances = self.fetch_balances(account_id)
         usd = balances[0]
         raw_eq = usd.venue_extensions.get("total_equity")
-        equity = to_decimal(raw_eq, "0") if raw_eq is not None else usd.total
+        if raw_eq is not None:
+            equity = to_decimal(raw_eq, "0")
+        elif self._active_backend == "local_paper":
+            with self._lock:
+                net_mv = Decimal("0")
+                for p in self._paper_positions.values():
+                    if p.account_id != account_id:
+                        continue
+                    marked = self._mark_paper_position_locked(p)
+                    px = marked.mark_price or marked.avg_entry_price or Decimal("0")
+                    mult = self._paper_multiplier(marked.symbol)
+                    mv = (marked.quantity * px * mult).quantize(Decimal("0.01"))
+                    net_mv += -mv if marked.position_side == "SHORT" else mv
+            equity = usd.total + net_mv
+        else:
+            equity = usd.total
         ext: dict[str, Any] = {
             "exchange": "TRADIER",
             "environment": self._environment,
@@ -959,7 +1009,11 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             return tuple(out)
 
         with self._lock:
-            return tuple(p for p in self._paper_positions.values() if p.account_id == account_id)
+            return tuple(
+                self._mark_paper_position_locked(p)
+                for p in self._paper_positions.values()
+                if p.account_id == account_id
+            )
 
     def fetch_open_orders(self, account_id: str) -> tuple[OrderSnapshot, ...]:
         self._ensure_open()
