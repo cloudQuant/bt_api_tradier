@@ -73,8 +73,11 @@ from bt_api_tradier.containers import (
 from bt_api_tradier.environment import (
     TradierEndpointConfig,
     TradierEnvironment,
+    normalize_and_validate_tradier_path,
     parse_tradier_environment,
     resolve_tradier_endpoints,
+    validate_tradier_headers,
+    validate_tradier_path_segment,
 )
 from bt_api_tradier.errors import TradierErrorTranslator, is_tradier_payload_error
 from bt_api_tradier.exchange_data import TradierExchangeData
@@ -358,14 +361,54 @@ class TradierRequestData(Feed, RestFeedMixin):
             tracker.entered = True
 
     def _require_account_id(self, account_id: str | None = None) -> str:
-        resolved = str(account_id or self.account_id or "").strip()
-        if not resolved:
+        raw_candidate = account_id if account_id is not None else self.account_id
+        if raw_candidate is None or not str(raw_candidate).strip():
             raise WriteAdmissionDeniedError(
                 "[TRADIER] Missing account_id for account-scoped endpoint"
             )
-        if "/" in resolved or "?" in resolved or any(c.isspace() for c in resolved):
-            raise ContractError(f"[TRADIER] Invalid account_id {resolved!r}")
-        return resolved
+        return validate_tradier_path_segment(raw_candidate, label="account_id")
+
+    def _prepare_request_target(
+        self,
+        endpoint_key_or_path: str,
+        *,
+        method: str | None,
+        path_params: Mapping[str, str] | None,
+        params: Mapping[str, Any] | None,
+        headers: Mapping[str, str] | None,
+    ) -> tuple[str, str, dict[str, Any] | None, dict[str, str]]:
+        if not isinstance(endpoint_key_or_path, str):
+            raise ContractError("[TRADIER] endpoint_key_or_path must be a string")
+        safe_path_params = (
+            {
+                str(k): validate_tradier_path_segment(v, label=str(k))
+                for k, v in path_params.items()
+            }
+            if path_params
+            else {}
+        )
+        if endpoint_key_or_path in self._params.rest_paths:
+            resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
+            template = self._params.get_rest_path(endpoint_key_or_path)
+            try:
+                formatted = template.format(**safe_path_params)
+            except KeyError as exc:
+                raise ContractError(
+                    f"[TRADIER] Missing required path parameter {exc} for {endpoint_key_or_path!r}"
+                ) from exc
+            resolved_path, inline_q = normalize_and_validate_tradier_path(formatted)
+        else:
+            resolved_method = (method or "GET").upper()
+            resolved_path, inline_q = normalize_and_validate_tradier_path(endpoint_key_or_path)
+
+        merged_params: dict[str, Any] = dict(inline_q)
+        if params:
+            merged_params.update(dict(params))
+        eff_params = merged_params if merged_params else None
+        req_headers = validate_tradier_headers(
+            {"Accept": "application/json", **(dict(headers) if headers else {})}
+        )
+        return resolved_method, resolved_path, eff_params, req_headers
 
     def request(
         self,
@@ -390,24 +433,18 @@ class TradierRequestData(Feed, RestFeedMixin):
             raise WriteAdmissionDeniedError(
                 f"[TRADIER] Missing Bearer access_token for {endpoint_key_or_path!r}"
             )
-        if endpoint_key_or_path in self._params.rest_paths:
-            resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
-            template = self._params.get_rest_path(endpoint_key_or_path)
-            resolved_path = template.format(**(dict(path_params) if path_params else {}))
-        else:
-            resolved_method = (method or "GET").upper()
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
-
+        resolved_method, resolved_path, eff_params, req_headers = self._prepare_request_target(
+            endpoint_key_or_path,
+            method=method,
+            path_params=path_params,
+            params=params,
+            headers=headers,
+        )
         eff_encoding: PayloadEncoding = (
             encoding
             if encoding is not None
             else ("form" if resolved_method in {"POST", "PUT"} else "query")
         )
-        req_headers = {"Accept": "application/json", **(dict(headers) if headers else {})}
         spec = EndpointSpec(
             method=resolved_method,
             path=resolved_path,
@@ -418,7 +455,7 @@ class TradierRequestData(Feed, RestFeedMixin):
         self._mark_wire_entered()
         raw_resp = self.http_engine.request(
             spec,
-            params=params,
+            params=eff_params,
             body=body if resolved_method in {"POST", "PUT"} else None,
             headers=req_headers,
             client_order_id=client_order_id,
@@ -459,24 +496,18 @@ class TradierRequestData(Feed, RestFeedMixin):
             raise WriteAdmissionDeniedError(
                 f"[TRADIER] Missing Bearer access_token for {endpoint_key_or_path!r}"
             )
-        if endpoint_key_or_path in self._params.rest_paths:
-            resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
-            template = self._params.get_rest_path(endpoint_key_or_path)
-            resolved_path = template.format(**(dict(path_params) if path_params else {}))
-        else:
-            resolved_method = (method or "GET").upper()
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
-
+        resolved_method, resolved_path, eff_params, req_headers = self._prepare_request_target(
+            endpoint_key_or_path,
+            method=method,
+            path_params=path_params,
+            params=params,
+            headers=headers,
+        )
         eff_encoding: PayloadEncoding = (
             encoding
             if encoding is not None
             else ("form" if resolved_method in {"POST", "PUT"} else "query")
         )
-        req_headers = {"Accept": "application/json", **(dict(headers) if headers else {})}
         spec = EndpointSpec(
             method=resolved_method,
             path=resolved_path,
@@ -487,7 +518,7 @@ class TradierRequestData(Feed, RestFeedMixin):
         self._mark_wire_entered()
         raw_resp = await self.async_http_engine.request(
             spec,
-            params=params,
+            params=eff_params,
             body=body if resolved_method in {"POST", "PUT"} else None,
             headers=req_headers,
             client_order_id=client_order_id,

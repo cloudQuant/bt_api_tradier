@@ -16,11 +16,16 @@ Official Tradier endpoints & environment rules (`https://docs.tradier.com/`):
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
-from urllib.parse import urlparse
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlparse
 
 from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00|0d|0a)", re.IGNORECASE)
 
 TradierEnvironment = Literal["live", "sandbox", "paper"]
 
@@ -66,8 +71,11 @@ __all__ = [
     "SANDBOX_REST_BASE_URL",
     "TradierEndpointConfig",
     "TradierEnvironment",
+    "normalize_and_validate_tradier_path",
     "parse_tradier_environment",
     "resolve_tradier_endpoints",
+    "validate_tradier_headers",
+    "validate_tradier_path_segment",
 ]
 
 
@@ -142,8 +150,86 @@ def parse_tradier_environment(
     return norm_env if norm_env is not None else "sandbox"
 
 
+def validate_tradier_path_segment(value: object, *, label: str = "path_param") -> str:
+    """Validate a single REST path template parameter against traversal & control characters."""
+    if value is None or isinstance(value, bool):
+        raise ContractError(f"[TRADIER] Invalid {label}: {value!r}")
+    raw = str(value)
+    if _ASCII_CTRL_RE.search(raw):
+        raise ContractError(f"[TRADIER] {label} contains forbidden control characters")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or any(ch.isspace() for ch in cleaned)
+        or _ENCODED_TRAVERSAL_RE.search(cleaned)
+    ):
+        raise ContractError(f"[TRADIER] Unsafe or invalid path segment for {label}: {cleaned!r}")
+    return cleaned
+
+
+def normalize_and_validate_tradier_path(raw_path: str) -> tuple[str, dict[str, str]]:
+    """Normalize a relative Tradier REST path and extract optional inline `?query` safely."""
+    if not isinstance(raw_path, str) or _ASCII_CTRL_RE.search(raw_path):
+        raise ContractError("[TRADIER] REST path contains forbidden control characters")
+    stripped = raw_path.strip()
+    if not stripped:
+        raise ContractError("[TRADIER] REST path must be non-empty")
+    if (
+        "://" in stripped
+        or stripped.startswith("//")
+        or "\\" in stripped
+        or "#" in stripped
+        or _ENCODED_TRAVERSAL_RE.search(stripped)
+    ):
+        raise ContractError(f"[TRADIER] Unsafe REST path rejected: {stripped!r}")
+
+    if "?" in stripped:
+        path_part, query_part = stripped.split("?", 1)
+        inline_params = {
+            k: v for k, v in parse_qsl(query_part, keep_blank_values=True) if k.strip()
+        }
+    else:
+        path_part = stripped
+        inline_params = {}
+
+    norm_path = path_part if path_part.startswith("/") else f"/{path_part}"
+    if norm_path.startswith("//") or "//" in norm_path:
+        raise ContractError(f"[TRADIER] Empty or protocol-relative segment in {stripped!r}")
+    segments = norm_path.split("/")[1:]
+    if not segments or any(
+        seg in {"", ".", ".."} or any(ch.isspace() for ch in seg) for seg in segments
+    ):
+        raise ContractError(f"[TRADIER] Path traversal or invalid segment in {stripped!r}")
+    return norm_path, inline_params
+
+
+def validate_tradier_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
+    """Validate HTTP request headers against CR/LF/NUL header injection."""
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    for raw_k, raw_v in headers.items():
+        k_str = str(raw_k)
+        v_str = str(raw_v)
+        if _ASCII_CTRL_RE.search(k_str) or _ASCII_CTRL_RE.search(v_str):
+            raise ContractError("[TRADIER] HTTP header contains forbidden control characters")
+        k_clean = k_str.strip()
+        if not k_clean or any(ch.isspace() or ch == ":" for ch in k_clean):
+            raise ContractError(f"[TRADIER] Invalid HTTP header name {k_str!r}")
+        out[k_clean] = v_str.strip()
+    return out
+
+
 def _validate_url(url: str, *, expected_schemes: frozenset[str], label: str) -> tuple[str, str]:
-    cleaned = str(url or "").strip().rstrip("/")
+    raw = str(url or "")
+    if _ASCII_CTRL_RE.search(raw):
+        raise ContractError(f"[TRADIER] {label} contains forbidden control characters")
+    cleaned = raw.strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[TRADIER] {label} must be a non-empty URL")
     parsed = urlparse(cleaned)
@@ -153,6 +239,10 @@ def _validate_url(url: str, *, expected_schemes: frozenset[str], label: str) -> 
         raise ContractError(
             f"[TRADIER] {label} {url!r} must use scheme in "
             f"{sorted(expected_schemes)} with a valid host"
+        )
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ContractError(
+            f"[TRADIER] {label} must not embed credentials, query parameters, or fragments"
         )
     if scheme in {"http", "ws"} and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(

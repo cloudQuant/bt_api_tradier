@@ -10,7 +10,9 @@ from bt_api_tradier.environment import (
     LIVE_REST_BASE_URL,
     SANDBOX_REST_BASE_URL,
     TradierEndpointConfig,
+    normalize_and_validate_tradier_path,
     resolve_tradier_endpoints,
+    validate_tradier_path_segment,
 )
 
 __all__ = [
@@ -133,9 +135,13 @@ class TradierExchangeData(ExchangeData):
         return self.rest_methods.get(key, "GET")
 
     def get_rest_url(self, key: str, **params: str) -> tuple[str, str]:
-        path = self.get_rest_path(key).format(**params)
+        safe_params = {
+            k: validate_tradier_path_segment(v, label=k) for k, v in params.items()
+        }
+        raw_path = self.get_rest_path(key).format(**safe_params)
+        norm_path, _ = normalize_and_validate_tradier_path(raw_path)
         method = self.get_rest_method(key)
-        return method, f"{self.rest_url}{path}"
+        return method, f"{self.rest_url}{norm_path}"
 
 
 class TradierExchangeDataStock(TradierExchangeData):
