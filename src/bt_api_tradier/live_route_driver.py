@@ -999,7 +999,8 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
             out: list[PositionSnapshot] = []
             want_opt = self._market_type == "OPT"
             unit: QuantityUnit = "contracts" if want_opt else "shares"
-            mult = Decimal("100") if want_opt else Decimal("1")
+            default_mult = Decimal("100") if want_opt else Decimal("1")
+            mult_by_sym: dict[str, Decimal] = {}
             now_utc = datetime.now(UTC)
 
             for row in rows:
@@ -1019,15 +1020,28 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 side: Literal["LONG", "SHORT"] = (
                     "LONG" if signed_qty > Decimal("0") else "SHORT"
                 )
+                raw_csize = row.get("contract_size")
+                csize_dec = to_decimal(raw_csize, "0") if raw_csize is not None else Decimal("0")
+                row_mult = csize_dec if (want_opt and csize_dec > Decimal("0")) else default_mult
+                mult_by_sym[canon] = row_mult
                 cost_basis = to_decimal(row.get("cost_basis"), "0")
                 avg_px = compute_tradier_unit_avg_price(
                     cost_basis=cost_basis,
                     quantity=signed_qty,
                     symbol=canon,
-                    contract_multiplier=mult,
+                    contract_multiplier=row_mult,
                 )
                 acq_dt = clean_tradier_str(row.get("date_acquired"))
                 obs_utc = parse_tradier_timestamp_utc(acq_dt) if acq_dt else now_utc
+                pos_ext: dict[str, Any] = {
+                    "exchange": "TRADIER",
+                    "environment": self._environment,
+                    "execution_backend": self._active_backend,
+                    "position_id": clean_tradier_str(row.get("id")) or "",
+                    "cost_basis_usd": str(cost_basis),
+                }
+                if want_opt:
+                    pos_ext["contract_multiplier"] = str(row_mult)
                 out.append(
                     PositionSnapshot(
                         route=self.descriptor.route_key,
@@ -1040,13 +1054,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                         mark_price=None,
                         unrealized_pnl=None,
                         observed_at_utc=obs_utc,
-                        venue_extensions={
-                            "exchange": "TRADIER",
-                            "environment": self._environment,
-                            "execution_backend": self._active_backend,
-                            "position_id": clean_tradier_str(row.get("id")) or "",
-                            "cost_basis_usd": str(cost_basis),
-                        },
+                        venue_extensions=pos_ext,
                     )
                 )
             if out and self._options.get("enrich_position_marks", "").strip().lower() in {
@@ -1061,8 +1069,12 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                     for q_row in unwrap_tradier_items(
                         q_raw, outer_key="quotes", inner_key="quote"
                     ):
-                        q_sym = str(q_row.get("symbol") or "").strip().upper()
+                        q_sym = clean_tradier_str(q_row.get("symbol"), upper=True) or ""
                         if not q_sym:
+                            continue
+                        try:
+                            q_canon = self.canonical_symbol(q_sym)
+                        except ContractError:
                             continue
                         tk_c = TradierTickerData(
                             q_row, q_sym, self._market_type, has_been_json_encoded=True
@@ -1070,7 +1082,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                         q_decs = tk_c.extract_decimals_usd()
                         mk = q_decs["last_price"] or q_decs["bid_price"] or q_decs["ask_price"]
                         if mk is not None and mk > Decimal("0"):
-                            marks_by_sym[q_sym] = mk
+                            marks_by_sym[q_canon] = mk
                     if marks_by_sym:
                         enriched: list[PositionSnapshot] = []
                         for p in out:
@@ -1078,6 +1090,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                             if mk_px is None:
                                 enriched.append(p)
                                 continue
+                            p_mult = mult_by_sym.get(p.symbol, default_mult)
                             upnl: Decimal | None = None
                             if p.avg_entry_price is not None and p.avg_entry_price > Decimal("0"):
                                 diff = (
@@ -1085,7 +1098,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                                     if p.position_side != "SHORT"
                                     else (p.avg_entry_price - mk_px)
                                 )
-                                upnl = (diff * p.quantity * mult).quantize(Decimal("0.01"))
+                                upnl = (diff * p.quantity * p_mult).quantize(Decimal("0.01"))
                             enriched.append(
                                 PositionSnapshot(
                                     route=p.route,
@@ -1598,6 +1611,10 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
     def get_option_expirations(self, underlying: str) -> Mapping[str, Any]:
         """Fetch available option expiration dates (`GET /markets/options/expirations`)."""
         self._ensure_open()
+        if not self.is_remote_backend:
+            raise CapabilityNotSupportedError(
+                "[TRADIER] Live/sandbox option expirations require environment='sandbox' or 'live'"
+            )
         self._require_remote_credentials("get_option_expirations")
         resp = self._call_remote_read(
             "option_expirations_unavailable",
@@ -1608,6 +1625,10 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
     def get_option_strikes(self, underlying: str, expiration: str) -> Mapping[str, Any]:
         """Fetch available option strikes (`GET /markets/options/strikes`)."""
         self._ensure_open()
+        if not self.is_remote_backend:
+            raise CapabilityNotSupportedError(
+                "[TRADIER] Live/sandbox option strikes require environment='sandbox' or 'live'"
+            )
         self._require_remote_credentials("get_option_strikes")
         resp = self._call_remote_read(
             "option_strikes_unavailable",

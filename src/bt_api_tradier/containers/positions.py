@@ -125,10 +125,19 @@ class TradierPositionData(PositionData):
         else:
             self.position_side = "NET"
 
+        raw_csize = row.get("contract_size")
+        csize_dec = to_decimal(raw_csize, "0") if raw_csize is not None else Decimal("0")
+        is_opt_sym = is_occ_option_symbol(sym)
+        eff_mult = (
+            csize_dec
+            if (is_opt_sym and csize_dec > Decimal("0"))
+            else (Decimal("100") if is_opt_sym else Decimal("1"))
+        )
         avg_px = compute_tradier_unit_avg_price(
             cost_basis=cost,
             quantity=qty,
             symbol=sym,
+            contract_multiplier=eff_mult,
         )
         self.avg_price = float(avg_px)
         raw_mk = (
@@ -140,9 +149,8 @@ class TradierPositionData(PositionData):
             mk_dec = to_decimal(raw_mk, "0")
             if mk_dec > Decimal("0") and qty != Decimal("0"):
                 self.mark_price = float(mk_dec)
-                mult = Decimal("100") if is_occ_option_symbol(sym) else Decimal("1")
                 diff = (mk_dec - avg_px) if qty > Decimal("0") else (avg_px - mk_dec)
-                self.position_unrealized_pnl = float(diff * abs(qty) * mult)
+                self.position_unrealized_pnl = float(diff * abs(qty) * eff_mult)
 
         self.date_acquired = clean_tradier_str(row.get("date_acquired"))
         self.server_time = parse_epoch_seconds(self.date_acquired)

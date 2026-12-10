@@ -774,6 +774,124 @@ def test_ocr_06_ws_frame_caps_utf8_guard_cross_route_attribution_unsubscribe_and
     assert len(closed_flags) == 2
 
 
+def test_ocr_07_paper_option_meta_fence_canonical_mark_enrichment_and_adjusted_multiplier() -> None:
+    from dataclasses import dataclass, field
+
+    import pytest
+    from bt_api_base.contracts.errors import CapabilityNotSupportedError
+
+    from bt_api_tradier.feeds.option import TradierRequestDataOption
+
+    manifest = build_manifest()
+
+    # 1. `local_paper` fails closed with `CapabilityNotSupportedError` on option metadata helpers
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___OPT"],
+    ) as paper_opt_drv:
+        with pytest.raises(CapabilityNotSupportedError):
+            paper_opt_drv.get_option_expirations("AAPL")
+        with pytest.raises(CapabilityNotSupportedError):
+            paper_opt_drv.get_option_strikes("AAPL", "2026-12-18")
+
+    # 2. `BRK/B` quote matches `BRK.B` canonical position during `enrich_position_marks`
+    @dataclass
+    class _Cfg:
+        account_id: str = "VA00001234"
+        environment: str = "sandbox"
+        write_enabled: bool = False
+        options: dict[str, str] = field(
+            default_factory=lambda: {"enrich_position_marks": "true"}
+        )
+
+    def _stk_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/positions"):
+            return httpx.Response(
+                200,
+                json={
+                    "positions": {
+                        "position": {
+                            "id": 701,
+                            "symbol": "BRK/B",
+                            "quantity": 10.0,
+                            "cost_basis": 4000.0,
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"quotes": {"quote": {"symbol": "BRK/B", "last": 450.0, "bid": 449.5}}},
+        )
+
+    stk_feed = TradierRequestDataStock(
+        queue.Queue(),
+        environment="sandbox",
+        account_id="VA00001234",
+        access_token="tok-ocr07-stk",
+        transport=httpx.MockTransport(_stk_handler),
+    )
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___STK"],
+        route_config=_Cfg(),
+        feed=stk_feed,
+    ) as stk_drv:
+        pos_list = stk_drv.fetch_positions("VA00001234")
+        assert len(pos_list) == 1
+        assert pos_list[0].symbol == "BRK.B"
+        assert pos_list[0].mark_price == Decimal("450.0")
+        assert pos_list[0].unrealized_pnl == Decimal("500.00")
+
+    # 3. Adjusted option deliverable `contract_size=150` honored in driver & `TradierPositionData`
+    adj_row = {
+        "id": 702,
+        "symbol": "AAPL261218C00200000",
+        "quantity": 2.0,
+        "cost_basis": 3000.0,
+        "contract_size": 150,
+        "mark_price": 12.0,
+    }
+    pos_c = TradierPositionData(
+        {"positions": {"position": adj_row}}, "AAPL261218C00200000", "OPT", True
+    ).init_data()
+    # 3000 / (2 * 150) = 10.00 avg_price; (12.0 - 10.0) * 2 * 150 = 600.0 unrealized_pnl
+    assert pos_c.get_avg_price() == pytest.approx(10.0)
+    assert pos_c.get_position_unrealized_pnl() == pytest.approx(600.0)
+
+    def _opt_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/positions"):
+            return httpx.Response(200, json={"positions": {"position": adj_row}})
+        return httpx.Response(
+            200,
+            json={
+                "quotes": {
+                    "quote": {"symbol": "AAPL  261218C00200000", "type": "option", "last": 12.0}
+                }
+            },
+        )
+
+    opt_feed = TradierRequestDataOption(
+        queue.Queue(),
+        environment="sandbox",
+        account_id="VA00001234",
+        access_token="tok-ocr07-opt",
+        transport=httpx.MockTransport(_opt_handler),
+    )
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___OPT"],
+        route_config=_Cfg(),
+        feed=opt_feed,
+    ) as opt_drv:
+        opt_pos = opt_drv.fetch_positions("VA00001234")
+        assert len(opt_pos) == 1
+        assert opt_pos[0].avg_entry_price == Decimal("10")
+        assert opt_pos[0].mark_price == Decimal("12.0")
+        assert opt_pos[0].unrealized_pnl == Decimal("600.00")
+
+
+
 
 
 
