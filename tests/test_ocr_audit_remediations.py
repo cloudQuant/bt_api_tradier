@@ -188,3 +188,155 @@ def test_ocr_01_tradier_null_string_sentinel_sanitization_across_driver_containe
         assert snap_ws.quantity == Decimal("10")
     finally:
         acct_ws.stop()
+
+
+def test_ocr_02_positive_finite_price_stop_validation_and_occ_strike_guards() -> None:
+    from dataclasses import dataclass, field
+
+    import pytest
+    from bt_api_base.contracts.errors import AmbiguousInstrumentError, ContractError
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        InstrumentId,
+        InstrumentSpec,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_tradier.direct_write_provider import TradierDirectWriteProvider
+    from bt_api_tradier.symbol_codec import format_occ_option_symbol
+    from tests.conftest import build_mock_feed
+
+    # 1. `format_occ_option_symbol` rejects bool (`TypeError`) and NaN/Inf/bad text
+    with pytest.raises(TypeError):
+        format_occ_option_symbol("AAPL", "2026-12-18", "C", True)
+    for bad_strike in (Decimal("NaN"), Decimal("Infinity"), Decimal("-10"), "0", "abc"):
+        with pytest.raises(AmbiguousInstrumentError):
+            format_occ_option_symbol("AAPL", "2026-12-18", "C", bad_strike)
+
+    # 2. REST feed `_fmt_price` rejects <= 0 and non-finite prices before wire I/O
+    recorded: list[httpx.Request] = []
+    feed = build_mock_feed(market_type="STK", recorded_requests=recorded)
+    spec = InstrumentSpec(
+        instrument_id=InstrumentId(
+            venue="TRADIER",
+            market_type="STK",
+            canonical_symbol="AAPL",
+            native_symbol="AAPL",
+        ),
+        native_quantity_unit="shares",
+        tick_size=Decimal("0.01"),
+        lot_size=Decimal("1"),
+        min_qty=Decimal("1"),
+        contract_multiplier=Decimal("1"),
+    )
+    writer = TradierDirectWriteProvider(
+        feed, route="TRADIER___STK", spec_resolver=lambda _s: spec
+    )
+    try:
+        for bad_px in (Decimal("0"), Decimal("-15.00"), Decimal("NaN"), Decimal("Infinity")):
+            with pytest.raises(ContractError):
+                feed.place_equity_order(
+                    symbol="AAPL", side="buy", quantity=10, order_type="limit", price=bad_px
+                )
+            with pytest.raises(ContractError):
+                feed.modify_order("9100001", order_type="limit", price=bad_px)
+        assert recorded == []
+
+        # 3. `TradierDirectWriteProvider._send_amend_order` rejects negative/zero `new_price`
+        # and negative/zero/non-finite/missing `new_stop_price` before wire PUT
+        def _g(intent_id: str) -> WriteAdmissionGrant:
+            nat = writer.reserve_native_identity(account_id="VA00001234")
+            return WriteAdmissionGrant(
+                intent_id=intent_id,
+                route="TRADIER___STK",
+                session_generation=writer.current_session_generation(),
+                native_identity=nat,
+            )
+
+        neg_amend = writer.send_single_write(
+            _g("ocr02-neg-px"),
+            "amend_order",
+            AmendOrderRequest(symbol="AAPL", order_id="9100001", new_price=Decimal("-15.00")),
+        )
+        assert neg_amend.status == WriteStatus.DEFINITE_REJECT
+        assert neg_amend.error_code == "INVALID_ORDER_PRICE"
+
+        neg_stop = writer.send_single_write(
+            _g("ocr02-neg-stop"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="AAPL",
+                order_id="9100001",
+                new_price=Decimal("225.00"),
+                venue_extensions={"new_order_type": "stop_limit", "new_stop_price": "-10.00"},
+            ),
+        )
+        assert neg_stop.status == WriteStatus.DEFINITE_REJECT
+        assert neg_stop.error_code == "INVALID_STOP_PRICE"
+
+        missing_stop = writer.send_single_write(
+            _g("ocr02-miss-stop"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="AAPL",
+                order_id="9100001",
+                new_price=Decimal("225.00"),
+                venue_extensions={"new_order_type": "stop_limit"},
+            ),
+        )
+        assert missing_stop.status == WriteStatus.DEFINITE_REJECT
+        assert missing_stop.error_code == "MISSING_STOP_PRICE"
+        assert [r for r in recorded if r.method == "PUT"] == []
+    finally:
+        feed.disconnect()
+
+    # 4. `local_paper` `_paper_amend_order` also rejects <= 0 `new_price` and `new_stop_price`
+    @dataclass
+    class _PaperCfg:
+        account_id: str = "VA00001234"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(default_factory=lambda: {"initial_equity_usd": "10000"})
+
+    manifest = build_manifest()
+    with TradierLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["TRADIER___STK"],
+        route_config=_PaperCfg(),
+    ) as pdrv:
+        def _pg(intent_id: str) -> WriteAdmissionGrant:
+            nat = pdrv.reserve_native_identity(account_id="VA00001234")
+            return WriteAdmissionGrant(
+                intent_id=intent_id,
+                route="TRADIER___STK",
+                session_generation=pdrv.current_session_generation(),
+                native_identity=nat,
+            )
+
+        placed = pdrv.send_single_write(
+            _pg("ocr02-p-place"),
+            "place_order",
+            OrderRequest(
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("200.00"),
+            ),
+        )
+        assert placed.order is not None
+        p_neg = pdrv.send_single_write(
+            _pg("ocr02-p-neg"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="AAPL", order_id=placed.order.order_id, new_price=Decimal("-50.00")
+            ),
+        )
+        assert p_neg.status == WriteStatus.DEFINITE_REJECT
+        assert p_neg.error_code == "INVALID_ORDER_PRICE"
+        assert pdrv.fetch_balances("VA00001234")[0].locked == Decimal("2000.00")
+

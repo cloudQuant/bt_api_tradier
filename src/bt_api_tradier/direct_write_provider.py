@@ -724,6 +724,16 @@ class TradierDirectWriteProvider:
         stop_price: Decimal | None,
         spec: InstrumentSpec | None,
     ) -> tuple[str, str] | None:
+        if price is not None and (not price.is_finite() or price <= Decimal("0")):
+            return (
+                "INVALID_ORDER_PRICE",
+                f"Order price must be finite and > 0, got {price}",
+            )
+        if stop_price is not None and (not stop_price.is_finite() or stop_price <= Decimal("0")):
+            return (
+                "INVALID_STOP_PRICE",
+                f"Stop price must be finite and > 0, got {stop_price}",
+            )
         if spec is None or spec.tick_size <= Decimal("0"):
             return None
         if price is not None and (price % spec.tick_size) != Decimal("0"):
@@ -989,6 +999,15 @@ class TradierDirectWriteProvider:
         ext = request.venue_extensions
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
 
+        if request.new_price is not None and (
+            not request.new_price.is_finite() or request.new_price <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "INVALID_ORDER_PRICE",
+                f"Amended price must be finite and > 0, got {request.new_price}",
+            )
         eff_price = (
             request.new_price
             if request.new_price is not None
@@ -996,7 +1015,24 @@ class TradierDirectWriteProvider:
         )
         new_stop: Decimal | None = None
         if ext.get("new_stop_price") is not None:
-            new_stop = to_decimal(ext["new_stop_price"], "0")
+            if isinstance(ext["new_stop_price"], float | bool):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "INVALID_STOP_PRICE",
+                    "new_stop_price forbids binary float or bool",
+                )
+            try:
+                new_stop = to_decimal(ext["new_stop_price"], default=None)
+            except ContractError as stop_exc:
+                return self._reject(grant, native_id, "INVALID_STOP_PRICE", stop_exc)
+            if new_stop <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "INVALID_STOP_PRICE",
+                    f"Amended stop_price must be > 0, got {new_stop}",
+                )
         elif prior is not None and prior.venue_extensions.get("stop_price") is not None:
             new_stop = to_decimal(prior.venue_extensions["stop_price"], "0")
 
@@ -1022,6 +1058,31 @@ class TradierDirectWriteProvider:
             "stop_market": "stop",
         }
         trd_type = otype_alias.get(raw_otype, raw_otype)
+        if trd_type not in {"market", "limit", "stop", "stop_limit", "debit", "credit"}:
+            return self._reject(
+                grant,
+                native_id,
+                "INVALID_ORDER_PARAMETER",
+                f"Unsupported Tradier Change Order type {trd_type!r}",
+            )
+        if trd_type in {"limit", "stop_limit", "debit", "credit"} and (
+            eff_price is None or eff_price <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "MISSING_LIMIT_PRICE",
+                f"{trd_type} Change Order requires price > 0",
+            )
+        if trd_type in {"stop", "stop_limit"} and (
+            new_stop is None or new_stop <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "MISSING_STOP_PRICE",
+                f"{trd_type} Change Order requires stop_price > 0",
+            )
         trd_dur = (
             str(
                 ext.get("duration")

@@ -18,7 +18,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal
 
 from bt_api_base.contracts.errors import AmbiguousInstrumentError, ContractError
@@ -75,10 +75,13 @@ def format_occ_option_symbol(
     if right not in {"C", "P"}:
         raise AmbiguousInstrumentError("TRADIER", f"{underlying}:{option_right}", candidates=0)
 
-    if isinstance(strike, float):
-        raise TypeError("Option strike forbids binary float; pass Decimal, int, or str")
-    strike_dec = Decimal(str(strike))
-    if strike_dec <= Decimal("0"):
+    if isinstance(strike, float | bool):
+        raise TypeError("Option strike forbids binary float or bool; pass Decimal, int, or str")
+    try:
+        strike_dec = strike if isinstance(strike, Decimal) else Decimal(str(strike).strip())
+    except InvalidOperation as exc:
+        raise AmbiguousInstrumentError("TRADIER", f"{underlying}:{strike}", candidates=0) from exc
+    if not strike_dec.is_finite() or strike_dec <= Decimal("0"):
         raise AmbiguousInstrumentError("TRADIER", f"{underlying}:{strike}", candidates=0)
     scaled = (strike_dec * Decimal("1000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     if scaled <= 0 or scaled > Decimal("99999999"):

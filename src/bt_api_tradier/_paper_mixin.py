@@ -796,14 +796,101 @@ class TradierPaperExecutionMixin:
                     ),
                 )
 
+            if request.new_price is not None and (
+                not request.new_price.is_finite() or request.new_price <= Decimal("0")
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="INVALID_ORDER_PRICE",
+                    error_message=f"Amended price must be > 0, got {request.new_price}",
+                )
             new_px = request.new_price if request.new_price is not None else existing.price
             ext = request.venue_extensions
             old_sp_raw = existing.venue_extensions.get("stop_price")
-            new_stop = (
-                to_decimal(ext["new_stop_price"], "0")
-                if ext.get("new_stop_price") is not None
-                else (to_decimal(old_sp_raw, "0") if old_sp_raw is not None else None)
-            )
+            new_stop: Decimal | None = None
+            if ext.get("new_stop_price") is not None:
+                if isinstance(ext["new_stop_price"], float | bool):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="INVALID_STOP_PRICE",
+                        error_message="new_stop_price forbids binary float or bool",
+                    )
+                try:
+                    new_stop = to_decimal(ext["new_stop_price"], default=None)
+                except ContractError as stop_exc:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="INVALID_STOP_PRICE",
+                        error_message=str(stop_exc),
+                    )
+                if new_stop <= Decimal("0"):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="INVALID_STOP_PRICE",
+                        error_message=f"Amended stop_price must be > 0, got {new_stop}",
+                    )
+            elif old_sp_raw is not None:
+                new_stop = to_decimal(old_sp_raw, "0")
+
+            eff_otype = existing.order_type
+            eff_native_type = str(
+                existing.venue_extensions.get("native_order_type") or existing.order_type.value
+            ).lower()
+            if ext.get("new_order_type") is not None:
+                raw_nt = str(ext["new_order_type"]).strip().lower()
+                nt_map: dict[str, tuple[OrderType, str]] = {
+                    "market": (OrderType.MARKET, "market"),
+                    "limit": (OrderType.LIMIT, "limit"),
+                    "stop": (OrderType.STOP_MARKET, "stop"),
+                    "stop_market": (OrderType.STOP_MARKET, "stop"),
+                    "stop_limit": (OrderType.STOP_LIMIT, "stop_limit"),
+                }
+                if raw_nt not in nt_map:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="INVALID_ORDER_PARAMETER",
+                        error_message=f"Unsupported paper Change Order type {raw_nt!r}",
+                    )
+                eff_otype, eff_native_type = nt_map[raw_nt]
+
+            if eff_otype in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+                new_px is None or new_px <= Decimal("0")
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="MISSING_LIMIT_PRICE",
+                    error_message=f"{eff_native_type} order requires price > 0",
+                )
+            if eff_otype in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and (
+                new_stop is None or new_stop <= Decimal("0")
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="MISSING_STOP_PRICE",
+                    error_message=f"{eff_native_type} order requires stop_price > 0",
+                )
+
             spec = self.get_instrument_spec(existing.symbol)
             if new_px is not None and (new_px % spec.tick_size) != Decimal("0"):
                 return WriteOutcome(
@@ -864,6 +951,7 @@ class TradierPaperExecutionMixin:
                 self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
 
             new_ext = dict(existing.venue_extensions)
+            new_ext["native_order_type"] = eff_native_type
             if new_stop is not None:
                 new_ext["stop_price"] = str(new_stop)
                 if ext.get("new_stop_price") is not None:
@@ -879,7 +967,7 @@ class TradierPaperExecutionMixin:
                 order_id=existing.order_id,
                 client_order_id=existing.client_order_id,
                 side=existing.side,
-                order_type=existing.order_type,
+                order_type=eff_otype,
                 status=existing.status,
                 quantity=existing.quantity,
                 filled_quantity=existing.filled_quantity,

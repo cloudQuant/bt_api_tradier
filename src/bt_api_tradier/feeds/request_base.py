@@ -126,7 +126,10 @@ def _fmt_price(val: Decimal | str | int | None) -> str | None:
         raise TypeError(
             "Tradier order prices forbid binary float or bool; pass Decimal, int, or str"
         )
-    return canonical_decimal_text(to_decimal(val, default=None))
+    dec = to_decimal(val, default=None)
+    if dec <= Decimal("0"):
+        raise ContractError(f"[TRADIER] Order price/stop must be > 0, got {val!r}")
+    return canonical_decimal_text(dec)
 
 
 def _fmt_qty(val: Decimal | str | int) -> str:
