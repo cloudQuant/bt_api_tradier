@@ -1,0 +1,30 @@
+{
+  "balances": {
+    "option_short_value": -1200.00,
+    "total_equity": 128450.75,
+    "account_number": "VA00001234",
+    "account_type": "margin",
+    "close_pl": 420.50,
+    "current_requirement": 18500.00,
+    "equity": 37000.00,
+    "long_market_value": 38200.00,
+    "market_value": 37000.00,
+    "open_pl": 1450.25,
+    "option_long_value": 3200.00,
+    "option_requirement": 1200.00,
+    "pending_orders_count": 2,
+    "short_market_value": -1200.00,
+    "stock_long_value": 35000.00,
+    "total_cash": 91450.75,
+    "uncleared_funds": 0.00,
+    "pending_cash": 2255.00,
+    "margin": {
+      "fed_call": 0,
+      "maintenance_call": 0,
+      "option_buying_power": 88000.50,
+      "stock_buying_power": 176001.00,
+      "stock_short_value": 0,
+      "sweep": 0
+    }
+  }
+}

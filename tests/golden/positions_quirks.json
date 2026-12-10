@@ -1,0 +1,16 @@
+{
+  "single": {
+    "positions": {
+      "position": {
+        "cost_basis": 4250.00,
+        "date_acquired": "2026-11-18T15:00:00.000Z",
+        "id": 300199,
+        "quantity": 10.0,
+        "symbol": "MSFT"
+      }
+    }
+  },
+  "empty_null": {
+    "positions": "null"
+  }
+}

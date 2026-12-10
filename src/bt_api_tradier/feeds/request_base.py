@@ -142,6 +142,24 @@ def _join_symbols(symbols: str | Sequence[str]) -> str:
     return ",".join(parts)
 
 
+def _wrap_normalize_func(
+    fn: Callable[[Any, dict[str, Any]], Any] | None,
+) -> Callable[[Any, dict[str, Any]], tuple[Any, bool]] | None:
+    if fn is None:
+        return None
+
+    def _wrapped(raw: Any, extra: dict[str, Any]) -> tuple[Any, bool]:
+        ok = not is_tradier_payload_error(raw)
+        if not ok:
+            return [], False
+        res = fn(raw, extra)
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], bool):
+            return res
+        return res, True
+
+    return _wrapped
+
+
 class TradierRequestData(Feed, RestFeedMixin):
     """Zero-fake-data HTTP REST base feed for Tradier Brokerage API v1."""
 
@@ -412,7 +430,11 @@ class TradierRequestData(Feed, RestFeedMixin):
             "request_type": endpoint_key_or_path,
             **(dict(extra_data) if extra_data else {}),
         }
-        return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+        return RequestData(
+            raw_resp,
+            merged_extra,
+            normalize_func=_wrap_normalize_func(normalize_func),
+        )
 
     async def async_request(
         self,
@@ -477,7 +499,11 @@ class TradierRequestData(Feed, RestFeedMixin):
             "request_type": endpoint_key_or_path,
             **(dict(extra_data) if extra_data else {}),
         }
-        return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+        return RequestData(
+            raw_resp,
+            merged_extra,
+            normalize_func=_wrap_normalize_func(normalize_func),
+        )
 
     # ------------------------------------------------------------------
     # 1. Partner OAuth 2.0 & User Profile

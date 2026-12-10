@@ -1,0 +1,99 @@
+{
+  "market_session": {
+    "stream": {
+      "url": "https://stream.tradier.com/v1/markets/events",
+      "sessionid": "04182756-7f9a-4b11-9c22-demo00000001"
+    }
+  },
+  "account_session": {
+    "stream": {
+      "url": "wss://ws.tradier.com/v1/accounts/events",
+      "sessionid": "88219310-1a2b-4c3d-9e00-demo00000002"
+    }
+  },
+  "market_ws_frames": {
+    "quote_aapl": {
+      "type": "quote",
+      "symbol": "AAPL",
+      "bid": 225.42,
+      "bidsz": 14,
+      "bidexch": "Q",
+      "biddate": "1765292410000",
+      "ask": 225.48,
+      "asksz": 9,
+      "askexch": "P",
+      "askdate": "1765292410000"
+    },
+    "quote_option": {
+      "type": "quote",
+      "symbol": "AAPL261218C00200000",
+      "bid": 31.80,
+      "bidsz": 20,
+      "bidexch": "C",
+      "biddate": "1765292411000",
+      "ask": 31.90,
+      "asksz": 18,
+      "askexch": "X",
+      "askdate": "1765292411000"
+    },
+    "trade_aapl": {
+      "type": "trade",
+      "symbol": "AAPL",
+      "exch": "Q",
+      "price": "225.45",
+      "size": "100",
+      "cvol": "38451300",
+      "date": "1765292412000",
+      "last": "225.45"
+    },
+    "summary_aapl": {
+      "type": "summary",
+      "symbol": "AAPL",
+      "open": "224.10",
+      "high": "226.20",
+      "low": "223.80",
+      "prevClose": "223.60"
+    },
+    "timesale_aapl": {
+      "type": "timesale",
+      "symbol": "AAPL",
+      "exch": "Q",
+      "bid": "225.42",
+      "ask": "225.48",
+      "last": "225.46",
+      "size": "50",
+      "date": "1765292413000",
+      "seq": 102938,
+      "flag": "",
+      "cancel": false,
+      "correction": false,
+      "session": "normal"
+    }
+  },
+  "account_ws_frames": {
+    "heartbeat": {
+      "event": "heartbeat",
+      "timestamp": "2026-12-09T14:45:00Z"
+    },
+    "order_filled": {
+      "event": "order",
+      "id": 9100099,
+      "account": "VA00001234",
+      "type": "limit",
+      "symbol": "AAPL",
+      "side": "buy",
+      "quantity": 10.0,
+      "status": "filled",
+      "duration": "day",
+      "price": 224.50,
+      "avg_fill_price": 224.48,
+      "exec_quantity": 10.0,
+      "last_fill_price": 224.48,
+      "last_fill_quantity": 10.0,
+      "remaining_quantity": 0.0,
+      "transaction_date": "2026-12-09T14:45:05.000Z",
+      "class": "equity",
+      "tag": "TRD-PLACE-0099"
+    }
+  }
+}

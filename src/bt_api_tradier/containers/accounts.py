@@ -52,6 +52,7 @@ class TradierBalanceData(BalanceData):
         self.cash_balance: float | None = None
         self.option_buying_power: float | None = None
         self.stock_buying_power: float | None = None
+        self.day_trade_buying_power: float | None = None
         self.has_been_init_data = False
 
     def init_data(self) -> Self:
@@ -74,6 +75,7 @@ class TradierBalanceData(BalanceData):
         self.cash_balance = float(metrics["total_cash"])
         self.stock_buying_power = float(metrics["stock_buying_power"])
         self.option_buying_power = float(metrics["option_buying_power"])
+        self.day_trade_buying_power = float(metrics["day_trade_buying_power"])
         self.has_been_init_data = True
         return self
 
@@ -82,6 +84,7 @@ class TradierBalanceData(BalanceData):
         data["cash_balance"] = self.cash_balance
         data["stock_buying_power"] = self.stock_buying_power
         data["option_buying_power"] = self.option_buying_power
+        data["day_trade_buying_power"] = self.day_trade_buying_power
         return data
 
 
@@ -111,6 +114,7 @@ class TradierAccountData(AccountData):
         self.total_unrealized_profit: float = 0.0
         self.total_wallet_balance: float = 0.0
         self.option_buying_power: float = 0.0
+        self.day_trade_buying_power: float = 0.0
         self.profile_accounts: tuple[dict[str, Any], ...] = ()
         self.has_been_init_data = False
 
@@ -166,6 +170,7 @@ class TradierAccountData(AccountData):
         self.total_unrealized_profit = float(metrics["open_pl"])
         self.total_wallet_balance = float(metrics["total_cash"])
         self.option_buying_power = float(metrics["option_buying_power"])
+        self.day_trade_buying_power = float(metrics["day_trade_buying_power"])
         self.all_data = {
             "exchange_name": self.exchange_name,
             "symbol_name": self.symbol_name,
@@ -179,6 +184,7 @@ class TradierAccountData(AccountData):
             "total_unrealized_profit": self.total_unrealized_profit,
             "total_wallet_balance": self.total_wallet_balance,
             "option_buying_power": self.option_buying_power,
+            "day_trade_buying_power": self.day_trade_buying_power,
         }
         self.has_been_init_data = True
         return self

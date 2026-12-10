@@ -800,7 +800,7 @@ class TradierLiveRouteDriver(TradierPaperExecutionMixin):
                 "option_buying_power" if self._market_type == "OPT" else "stock_buying_power"
             )
             avail = to_decimal(metrics[bp_key], "0")
-            locked = to_decimal(metrics["used_funds"], "0")
+            locked = to_decimal(metrics["used_margin"], "0")
             total_eq = to_decimal(metrics["total_equity"], "0")
             total = max(total_eq, avail + locked)
             return (

@@ -1,0 +1,35 @@
+{
+  "expirations": {
+    "expirations": {
+      "expiration": [
+        {
+          "date": "2026-12-18",
+          "contract_size": 100,
+          "expiration_type": "standard"
+        },
+        {
+          "date": "2026-12-24",
+          "contract_size": 100,
+          "expiration_type": "weeklys"
+        }
+      ]
+    }
+  },
+  "strikes": {
+    "strikes": {
+      "strike": [180.0, 190.0, 200.0, 210.0, 220.0, 225.0, 230.0]
+    }
+  },
+  "lookup": {
+    "symbols": [
+      {
+        "rootSymbol": "AAPL",
+        "options": [
+          "AAPL261218C00200000",
+          "AAPL261218P00180000",
+          "AAPL261218C00210000"
+        ]
+      }
+    ]
+  }
+}

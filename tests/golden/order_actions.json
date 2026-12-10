@@ -1,0 +1,83 @@
+{
+  "place_ack": {
+    "order": {
+      "id": 9100099,
+      "status": "ok",
+      "partner_id": "TRD-PLACE-0099"
+    }
+  },
+  "modify_ack": {
+    "order": {
+      "id": 9100099,
+      "status": "ok"
+    }
+  },
+  "cancel_ack": {
+    "order": {
+      "id": 9100099,
+      "status": "ok"
+    }
+  },
+  "preview": {
+    "order": {
+      "status": "ok",
+      "commission": 0.0,
+      "cost": 2245.00,
+      "fees": 0.0,
+      "symbol": "AAPL",
+      "quantity": 10,
+      "side": "buy",
+      "type": "limit",
+      "duration": "day",
+      "result": true,
+      "order_cost": 2245.00,
+      "margin_change": 1122.50,
+      "request_date": "2026-12-09T14:30:00.000Z",
+      "extended_hours": false,
+      "class": "equity",
+      "strategy": "equity"
+    }
+  },
+  "multileg_order": {
+    "order": {
+      "id": 9100200,
+      "type": "debit",
+      "symbol": "AAPL",
+      "side": "buy",
+      "quantity": 1.0,
+      "status": "open",
+      "duration": "day",
+      "price": 5.20,
+      "avg_fill_price": 0.0,
+      "exec_quantity": 0.0,
+      "create_date": "2026-12-09T15:00:00.000Z",
+      "transaction_date": "2026-12-09T15:00:01.000Z",
+      "class": "multileg",
+      "num_legs": 2,
+      "strategy": "spread",
+      "tag": "TRD-SPREAD-01",
+      "leg": [
+        {
+          "id": 9100201,
+          "type": "debit",
+          "symbol": "AAPL",
+          "option_symbol": "AAPL261218C00200000",
+          "side": "buy_to_open",
+          "quantity": 1.0,
+          "status": "open",
+          "duration": "day"
+        },
+        {
+          "id": 9100202,
+          "type": "debit",
+          "symbol": "AAPL",
+          "option_symbol": "AAPL261218C00210000",
+          "side": "sell_to_open",
+          "quantity": 1.0,
+          "status": "open",
+          "duration": "day"
+        }
+      ]
+    }
+  }
+}

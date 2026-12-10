@@ -1,0 +1,46 @@
+{
+  "pdt_account": {
+    "balances": {
+      "option_short_value": 0.0,
+      "total_equity": 45200.00,
+      "account_number": "VA00009999",
+      "account_type": "pdt",
+      "close_pl": -85.00,
+      "current_requirement": 5000.00,
+      "market_value": 10000.00,
+      "open_pl": 310.00,
+      "option_requirement": 0.00,
+      "pending_orders_count": 0,
+      "total_cash": 35200.00,
+      "pending_cash": 0.00,
+      "pdt": {
+        "fed_call": 0,
+        "maintenance_call": 0,
+        "option_buying_power": 35200.00,
+        "stock_buying_power": 140800.00,
+        "day_trade_buying_power": 140800.00,
+        "stock_short_value": 0
+      }
+    }
+  },
+  "cash_account": {
+    "balances": {
+      "option_short_value": 0.0,
+      "total_equity": 15000.00,
+      "account_number": "VA00005555",
+      "account_type": "cash",
+      "close_pl": 0.00,
+      "market_value": 4500.00,
+      "open_pl": 125.00,
+      "option_requirement": 0.00,
+      "pending_orders_count": 1,
+      "total_cash": 10500.00,
+      "pending_cash": 500.00,
+      "cash": {
+        "cash_available": 10000.00,
+        "sweep": 0,
+        "unsettled_funds": 500.00
+      }
+    }
+  }
+}

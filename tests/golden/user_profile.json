@@ -1,0 +1,28 @@
+{
+  "profile": {
+    "id": "id-trd-demo-0001",
+    "name": "Jane Trader",
+    "account": [
+      {
+        "account_number": "VA00001234",
+        "classification": "individual",
+        "date_created": "2025-03-14T15:20:00.000Z",
+        "day_trader": false,
+        "option_level": 3,
+        "status": "active",
+        "type": "margin",
+        "last_update_date": "2026-12-01T14:00:00.000Z"
+      },
+      {
+        "account_number": "VA00009999",
+        "classification": "individual",
+        "date_created": "2025-06-01T12:00:00.000Z",
+        "day_trader": true,
+        "option_level": 4,
+        "status": "active",
+        "type": "pdt",
+        "last_update_date": "2026-12-01T14:00:00.000Z"
+      }
+    ]
+  }
+}

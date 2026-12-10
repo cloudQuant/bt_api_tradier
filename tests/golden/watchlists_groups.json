@@ -1,0 +1,38 @@
+{
+  "watchlists": {
+    "watchlists": {
+      "watchlist": [
+        {
+          "name": "Default",
+          "id": "default",
+          "public_id": "public-trd-01",
+          "items": {
+            "item": [
+              {"symbol": "AAPL", "id": "aapl"},
+              {"symbol": "SPY", "id": "spy"}
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "position_groups": {
+    "position_groups": {
+      "position_group": [
+        {
+          "id": "pg-001",
+          "label": "AAPL Covered Call",
+          "symbols": ["AAPL", "AAPL261218C00200000"]
+        }
+      ]
+    }
+  },
+  "oauth_token": {
+    "access_token": "trd-refreshed-demo-token-0001",
+    "expires_in": 86399,
+    "issued_at": 1765292400,
+    "refresh_token": "trd-refresh-demo-token-0002",
+    "scope": "read write market trade stream",
+    "status": "approved"
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "apigee_product_mismatch": {
+    "fault": {
+      "faultstring": "Invalid API call as no apiproduct match found",
+      "detail": {
+        "errorcode": "keymanagement.service.InvalidAPICallAsNoApiProductMatchFound"
+      }
+    }
+  },
+  "invalid_access_token": {
+    "fault": {
+      "faultstring": "Invalid Access Token",
+      "detail": {
+        "errorcode": "oauth.v2.InvalidAccessToken"
+      }
+    }
+  },
+  "expired_access_token": {
+    "fault": {
+      "faultstring": "Access Token expired",
+      "detail": {
+        "errorcode": "oauth.v2.AccessTokenExpired"
+      }
+    }
+  },
+  "quota_violation": {
+    "fault": {
+      "faultstring": "Rate limit quota violation. Quota limit exceeded.",
+      "detail": {
+        "errorcode": "policies.ratelimit.QuotaViolation"
+      }
+    }
+  },
+  "backoffice_margin_reject": {
+    "errors": {
+      "error": [
+        "Backoffice rejected override of the order.",
+        "InitialMargin"
+      ]
+    }
+  },
+  "invalid_parameter": {
+    "errors": {
+      "error": "Invalid parameter: duration"
+    }
+  },
+  "order_not_found": {
+    "errors": {
+      "error": "order not found"
+    }
+  },
+  "gateway_timeout_ambiguous": {
+    "fault": {
+      "faultstring": "Gateway Timeout: upstream backoffice service temporarily unavailable",
+      "detail": {
+        "errorcode": "messaging.adaptors.http.flow.GatewayTimeout"
+      }
+    }
+  }
+}

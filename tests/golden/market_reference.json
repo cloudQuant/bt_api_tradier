@@ -1,0 +1,62 @@
+{
+  "clock": {
+    "clock": {
+      "date": "2026-12-09",
+      "description": "Market is open from 09:30 to 16:00",
+      "state": "open",
+      "timestamp": 1765292400,
+      "next_change": "16:00",
+      "next_state": "postmarket"
+    }
+  },
+  "calendar": {
+    "calendar": {
+      "month": 12,
+      "year": 2026,
+      "days": {
+        "day": [
+          {
+            "date": "2026-12-24",
+            "status": "open",
+            "description": "Market closes early at 13:00",
+            "open": {"start": "09:30", "end": "13:00"}
+          },
+          {
+            "date": "2026-12-25",
+            "status": "closed",
+            "description": "Market is closed for Christmas Day"
+          },
+          {
+            "date": "2026-12-26",
+            "status": "closed",
+            "description": "Market is closed for weekend"
+          },
+          {
+            "date": "2026-12-28",
+            "status": "open",
+            "description": "Market is open",
+            "open": {"start": "09:30", "end": "16:00"}
+          }
+        ]
+      }
+    }
+  },
+  "lookup_securities": {
+    "securities": {
+      "security": [
+        {
+          "symbol": "AAPL",
+          "exchange": "Q",
+          "type": "stock",
+          "description": "Apple Inc"
+        },
+        {
+          "symbol": "SPY",
+          "exchange": "P",
+          "type": "etf",
+          "description": "SPDR S&P 500 ETF Trust"
+        }
+      ]
+    }
+  }
+}
