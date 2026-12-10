@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -239,6 +240,7 @@ class TradierMarketStream(MarketStreamPort):
         filters: Sequence[str] = ("trade", "quote", "summary"),
         heartbeat_timeout_sec: float = 30.0,
         ws_connector: Callable[[str], Any] | None = None,
+        spawn_reader: bool = False,
     ) -> None:
         self.route = str(route or "TRADIER___STK").strip().upper()
         self._market_type = "OPT" if self.route.endswith("___OPT") else "STK"
@@ -252,6 +254,7 @@ class TradierMarketStream(MarketStreamPort):
         self._filters = tuple(filters)
         self._session_id: str | None = session_id.strip() if session_id else None
         self._ws_connector = ws_connector
+        self._spawn_reader = bool(spawn_reader)
         self._ws_conn: Any = None
         self._ws_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -281,6 +284,17 @@ class TradierMarketStream(MarketStreamPort):
     def is_healthy(self) -> bool:
         return self._engine.is_healthy
 
+    @property
+    def recovery_required(self) -> bool:
+        with self._engine._lock:
+            return bool(self._engine._recovery_required)
+
+    def mark_reconciled(self) -> None:
+        """Clear post-reconnect `recovery_required` flag once snapshot reconciliation completes."""
+        with self._engine._lock:
+            self._engine._recovery_required = False
+            self._engine._last_rx_mono = time.monotonic()
+
     def _require_live_streaming(self) -> None:
         if self._environment != "live":
             raise CapabilityNotSupportedError(
@@ -305,6 +319,21 @@ class TradierMarketStream(MarketStreamPort):
             self._session_id = sid
             return sid
 
+    def _reader_loop(self, conn: Any) -> None:
+        while not self._stop_event.is_set():
+            try:
+                raw = conn.recv()
+            except Exception:
+                if not self._stop_event.is_set():
+                    self.trigger_reconnect(reason="reader_disconnect", rotate_session=True)
+                return
+            if raw is None or raw in ("", b""):
+                if not self._stop_event.is_set():
+                    self.trigger_reconnect(reason="reader_eof", rotate_session=True)
+                return
+            with contextlib.suppress(MalformedPayloadError):
+                self.ingest_raw_frame(raw)
+
     def start(self) -> None:
         self._require_live_streaming()
         with self._state_lock:
@@ -316,18 +345,39 @@ class TradierMarketStream(MarketStreamPort):
                 self._ws_conn = self._ws_connector(self._ws_url)
                 if self._symbols and self._session_id:
                     self._send_subscription_locked()
+            conn = self._ws_conn
+            if (
+                self._spawn_reader
+                and conn is not None
+                and callable(getattr(conn, "recv", None))
+                and (self._ws_thread is None or not self._ws_thread.is_alive())
+            ):
+                t = threading.Thread(
+                    target=self._reader_loop,
+                    args=(conn,),
+                    name=f"tradier-mkt-ws-{self.route}",
+                    daemon=True,
+                )
+                self._ws_thread = t
+                t.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         with self._state_lock:
             conn = self._ws_conn
             self._ws_conn = None
+            thread = self._ws_thread
+            self._ws_thread = None
+            self._last_state_by_symbol.clear()
             self._engine.stop()
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
-        thread = self._ws_thread
-        if thread is not None and thread.is_alive():
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
             thread.join(timeout=2.0)
 
     def _send_subscription_locked(self) -> dict[str, Any]:
@@ -375,6 +425,8 @@ class TradierMarketStream(MarketStreamPort):
         emitted: list[StreamEventEnvelope] = []
         for msg in frames:
             ev_type = str(msg.get("type") or "quote").strip().lower()
+            if ev_type == "timesale" and bool(msg.get("cancel")) is True:
+                continue
             raw_sym = str(msg.get("symbol") or "").strip().upper()
             if not raw_sym:
                 continue
@@ -464,8 +516,9 @@ class TradierMarketStream(MarketStreamPort):
     def trigger_reconnect(
         self, *, reason: str = "disconnect", rotate_session: bool = False
     ) -> bool:
-        if rotate_session:
-            with self._state_lock:
+        with self._state_lock:
+            self._last_state_by_symbol.clear()
+            if rotate_session:
                 self._session_id = None
         return self._engine.trigger_single_flight_reconnect(reason=reason)
 
@@ -491,6 +544,7 @@ class TradierAccountStream:
         exclude_accounts: Sequence[str] = (),
         heartbeat_timeout_sec: float = 45.0,
         ws_connector: Callable[[str], Any] | None = None,
+        spawn_reader: bool = False,
     ) -> None:
         self.route = str(route or "TRADIER___STK").strip().upper()
         self.account_id = str(account_id or "").strip()
@@ -505,7 +559,10 @@ class TradierAccountStream:
         self._exclude_accounts = tuple(exclude_accounts)
         self._session_id: str | None = session_id.strip() if session_id else None
         self._ws_connector = ws_connector
+        self._spawn_reader = bool(spawn_reader)
         self._ws_conn: Any = None
+        self._ws_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
         self._lock = threading.RLock()
         self._heartbeat_count = 0
         self._event_counter = 0
@@ -531,6 +588,17 @@ class TradierAccountStream:
     def is_healthy(self) -> bool:
         return self._engine.is_healthy
 
+    @property
+    def recovery_required(self) -> bool:
+        with self._engine._lock:
+            return bool(self._engine._recovery_required)
+
+    def mark_reconciled(self) -> None:
+        """Clear post-reconnect `recovery_required` flag once account reconciliation completes."""
+        with self._engine._lock:
+            self._engine._recovery_required = False
+            self._engine._last_rx_mono = time.monotonic()
+
     def _require_live_streaming(self) -> None:
         if self._environment != "live":
             raise CapabilityNotSupportedError(
@@ -553,9 +621,25 @@ class TradierAccountStream:
             self._session_id = sid
             return sid
 
+    def _reader_loop(self, conn: Any) -> None:
+        while not self._stop_event.is_set():
+            try:
+                raw = conn.recv()
+            except Exception:
+                if not self._stop_event.is_set():
+                    self.trigger_reconnect(reason="reader_disconnect", rotate_session=True)
+                return
+            if raw is None or raw in ("", b""):
+                if not self._stop_event.is_set():
+                    self.trigger_reconnect(reason="reader_eof", rotate_session=True)
+                return
+            with contextlib.suppress(MalformedPayloadError):
+                self.ingest_raw_frame(raw)
+
     def start(self) -> None:
         self._require_live_streaming()
         with self._lock:
+            self._stop_event.clear()
             sid = self.ensure_session(force_new=False)
             self._engine.start()
             if self._ws_connector is not None and self._ws_conn is None:
@@ -567,15 +651,47 @@ class TradierAccountStream:
                 )
                 self._ws_conn.send(json.dumps(sub, separators=(",", ":")))
             self._engine.record_subscription_ack("order")
+            conn = self._ws_conn
+            if (
+                self._spawn_reader
+                and conn is not None
+                and callable(getattr(conn, "recv", None))
+                and (self._ws_thread is None or not self._ws_thread.is_alive())
+            ):
+                t = threading.Thread(
+                    target=self._reader_loop,
+                    args=(conn,),
+                    name=f"tradier-acct-ws-{self.account_id}",
+                    daemon=True,
+                )
+                self._ws_thread = t
+                t.start()
 
     def stop(self) -> None:
+        self._stop_event.set()
         with self._lock:
             conn = self._ws_conn
             self._ws_conn = None
+            thread = self._ws_thread
+            self._ws_thread = None
             self._engine.stop()
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=2.0)
+
+    def trigger_reconnect(
+        self, *, reason: str = "disconnect", rotate_session: bool = False
+    ) -> bool:
+        with self._lock:
+            if rotate_session:
+                self._session_id = None
+        return self._engine.trigger_single_flight_reconnect(reason=reason)
 
     def ingest_raw_frame(
         self,
@@ -585,6 +701,12 @@ class TradierAccountStream:
     ) -> tuple[StreamEventEnvelope, ...]:
         """Ingest Account WS `heartbeat` or `order` JSON frames (private events never coalesce)."""
         self._require_live_streaming()
+        if (
+            isinstance(session_generation, bool)
+            or not isinstance(session_generation, int)
+            or session_generation < 1
+        ):
+            raise ContractError("[TRADIER] session_generation must be an integer >= 1")
         frames = split_newline_json_frames(raw_frame)
         emitted: list[StreamEventEnvelope] = []
         for msg in frames:

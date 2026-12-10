@@ -596,3 +596,108 @@ def test_bhs_05_local_paper_short_liability_close_guard_market_cash_stop_and_cro
         assert filled_stop is not None
         assert filled_stop.status == OrderLifecycleStatus.FILLED
         assert filled_stop.avg_fill_price == Decimal("196.10")
+
+
+def test_bhs_06_ws_mark_reconciled_reader_loop_timesale_cancel_and_bbo_reset() -> None:
+    import json
+    import queue
+    import time
+    from decimal import Decimal
+
+    from bt_api_base.contracts.envelopes import StreamGapNotice
+    from bt_api_base.contracts.models import TickerSnapshot
+
+    from bt_api_tradier.websocket import TradierAccountStream, TradierMarketStream
+
+    class _FakeWsConn:
+        def __init__(self, frames: list[str]) -> None:
+            self.sent: list[str] = []
+            self._q: queue.Queue[str] = queue.Queue()
+            for fr in frames:
+                self._q.put(fr)
+            self.closed = False
+
+        def send(self, data: str) -> None:
+            self.sent.append(data)
+
+        def recv(self) -> str:
+            if self.closed:
+                return ""
+            try:
+                return self._q.get(timeout=0.05)
+            except queue.Empty:
+                return ""
+
+        def close(self) -> None:
+            self.closed = True
+
+    # 1. Background reader loop + `timesale` `cancel: true` filter + EOF gap + `mark_reconciled()`
+    frames = [
+        json.dumps(
+            {"type": "quote", "symbol": "AAPL", "bid": 225.0, "bidsz": 2, "ask": 225.2, "asksz": 3}
+        ),
+        json.dumps({"type": "timesale", "symbol": "AAPL", "last": 999.99, "cancel": True}),
+        json.dumps({"type": "timesale", "symbol": "AAPL", "last": 225.15, "cancel": False}),
+    ]
+    fake_conn = _FakeWsConn(frames)
+    mkt_stream = TradierMarketStream(
+        route="TRADIER___STK",
+        environment="live",
+        session_id="mkt-sess-01",
+        ws_connector=lambda _url: fake_conn,
+        spawn_reader=True,
+    )
+    mkt_stream.subscribe(["AAPL"])
+    mkt_stream.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not mkt_stream.recovery_required and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        page = mkt_stream.poll_events()
+        # Quote -> TickerSnapshot + OrderBookSnapshot, valid timesale -> TickerSnapshot,
+        # canceled timesale (999.99) skipped, then EOF -> StreamGapNotice!
+        tickers = [e.payload for e in page.events if isinstance(e.payload, TickerSnapshot)]
+        assert len(tickers) == 2
+        assert tickers[-1].last_price == Decimal("225.15")
+        assert all(t.last_price != Decimal("999.99") for t in tickers)
+        assert any(isinstance(e.payload, StreamGapNotice) for e in page.events)
+
+        # Before mark_reconciled, recovery_required locks is_healthy == False
+        assert mkt_stream.recovery_required is True
+        assert mkt_stream.is_healthy is False
+        mkt_stream.mark_reconciled()
+        assert mkt_stream.recovery_required is False
+        assert mkt_stream.is_healthy is True
+
+        # Reconnect cleared stale BBO (`_last_state_by_symbol`), so post-reconnect trade frame
+        # does NOT carry stale pre-disconnect bid=225.0!
+        post_env = mkt_stream.ingest_raw_frame(
+            json.dumps({"type": "trade", "symbol": "AAPL", "price": 226.00, "size": 100})
+        )
+        post_tk = post_env[0].payload
+        assert isinstance(post_tk, TickerSnapshot)
+        assert post_tk.last_price == Decimal("226.00")
+        assert post_tk.bid_price is None
+    finally:
+        mkt_stream.stop()
+
+    # 2. `TradierAccountStream`: `trigger_reconnect()` + `mark_reconciled()` + `session_generation`
+    acct_stream = TradierAccountStream(
+        route="TRADIER___STK",
+        account_id="VA00001234",
+        environment="live",
+        session_id="acct-sess-01",
+    )
+    acct_stream.start()
+    try:
+        assert acct_stream.is_healthy is True
+        with pytest.raises(ContractError):
+            acct_stream.ingest_raw_frame('{"event": "heartbeat"}', session_generation=0)
+        assert acct_stream.trigger_reconnect(reason="net_drop", rotate_session=True) is True
+        assert acct_stream.session_id is None
+        assert acct_stream.is_healthy is False
+        acct_stream.mark_reconciled()
+        assert acct_stream.is_healthy is True
+    finally:
+        acct_stream.stop()
