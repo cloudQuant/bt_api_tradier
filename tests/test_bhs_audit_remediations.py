@@ -1028,3 +1028,56 @@ def test_bhs_08_frozen_orderbook_list_getters_subpenny_tick_order_legs_and_calen
         assert len(cal._month_cache) <= 4
     finally:
         feed.disconnect()
+
+
+def test_bhs_09_host_env_isolation_async_context_manager_and_error_table_consistency() -> None:
+    import asyncio
+    import os
+    import queue
+
+    from bt_api_tradier.errors import TradierErrorTranslator, classify_tradier_error
+    from bt_api_tradier.feeds.stock import TradierRequestDataStock
+    from tests.conftest import load_golden
+
+    # 1. Host `TRADIER_*` env vars are isolated automatically by `_isolate_tradier_host_env`
+    assert not any(k.startswith("TRADIER_") for k in os.environ)
+
+    # 2. Sync & Async context managers (`with` / `async with` + `async_request`) close cleanly
+    with build_mock_feed(market_type="STK", environment="sandbox") as sync_feed:
+        clock_resp = sync_feed.get_market_clock()
+        assert clock_resp.get_input_data()["clock"]["state"] == "open"
+    assert sync_feed.is_closed is True
+
+    quotes_golden = load_golden("quotes.json")
+
+    class _AsyncMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.headers.get("Authorization") == "Bearer trd-async-tok"
+            return httpx.Response(200, json=quotes_golden)
+
+    async def _run_async() -> None:
+        async with TradierRequestDataStock(
+            queue.Queue(),
+            environment="sandbox",
+            account_id="VA00001234",
+            access_token="trd-async-tok",
+            async_transport=_AsyncMockTransport(),
+        ) as afeed:
+            aresp = await afeed.async_request("get_quotes", params={"symbols": "AAPL"})
+            assert "quotes" in aresp.get_input_data()
+        assert afeed.is_closed is True
+
+    asyncio.run(_run_async())
+
+    # 3. Bidirectional error-table consistency across all official golden error fixtures
+    err_fixtures = load_golden("errors.json")
+    assert len(err_fixtures) >= 6
+    for key, payload in err_fixtures.items():
+        status_code = 504 if "timeout" in key else None
+        classified = classify_tradier_error(payload, status_code=status_code)
+        unified = TradierErrorTranslator.translate(payload, "TRADIER")
+        assert classified is not None, f"classify_tradier_error missed {key}"
+        assert unified is not None, f"TradierErrorTranslator missed {key}"
+        assert classified.definite_reject != classified.execution_unknown, (
+            f"Non-exclusive reject/unknown classification on {key}"
+        )

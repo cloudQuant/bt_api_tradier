@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+from bt_api_base._compat import Self
 from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.adapter.transport import (
     AsyncHttpEngine,
@@ -328,6 +329,21 @@ class TradierRequestData(Feed, RestFeedMixin):
         self._is_closed = True
         self.http_engine.close()
         await self.async_http_engine.aclose()
+        super().disconnect()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.disconnect()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
         return {

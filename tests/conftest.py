@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
+import pytest
 
 from bt_api_tradier.feeds.option import TradierRequestDataOption
 from bt_api_tradier.feeds.request_base import TradierRequestData
 from bt_api_tradier.feeds.stock import TradierRequestDataStock
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tradier_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent developer host `TRADIER_*` environment variables from leaking into tests."""
+    for key in list(os.environ):
+        if key.startswith("TRADIER_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def load_golden_text(filename: str) -> str:
