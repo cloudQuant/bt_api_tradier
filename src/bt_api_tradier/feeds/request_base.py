@@ -2103,3 +2103,642 @@ class TradierRequestData(Feed, RestFeedMixin):
             path_params={"watchlist_id": wid, "symbol": sym},
             operation_kind="write",
         )
+
+    # ------------------------------------------------------------------
+    # 9. First-Class Asynchronous Endpoint Parity (`AsyncHttpEngine`)
+    # ------------------------------------------------------------------
+    async def async_get_user_profile(self) -> RequestData:
+        """Asynchronously call `GET /user/profile` normalized to `[TradierAccountData]`."""
+        return await self.async_request(
+            "get_user_profile",
+            normalize_func=lambda raw, extra: [
+                TradierAccountData(
+                    raw,
+                    "USD",
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+            ],
+        )
+
+    async def async_get_balance(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        *,
+        account_id: str | None = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Async `GET /accounts/{id}/balances` normalized to `[TradierBalanceData]`."""
+        del symbol, kwargs
+        acct = self._require_account_id(account_id)
+        return await self.async_request(
+            "get_account_balances",
+            path_params={"account_id": acct},
+            extra_data={
+                "symbol_name": "USD",
+                **(dict(extra_data) if isinstance(extra_data, Mapping) else {}),
+            },
+            normalize_func=lambda raw, extra: [
+                TradierBalanceData(
+                    raw,
+                    "USD",
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                    account_id=acct,
+                ).init_data()
+            ],
+        )
+
+    async def async_get_account(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        *,
+        account_id: str | None = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Async `GET /accounts/{id}/balances` normalized to `[TradierAccountData]`."""
+        del symbol, kwargs
+        acct = self._require_account_id(account_id)
+        return await self.async_request(
+            "get_account_balances",
+            path_params={"account_id": acct},
+            extra_data={
+                "symbol_name": "USD",
+                **(dict(extra_data) if isinstance(extra_data, Mapping) else {}),
+            },
+            normalize_func=lambda raw, extra: [
+                TradierAccountData(
+                    raw,
+                    "USD",
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                    account_id=acct,
+                ).init_data()
+            ],
+        )
+
+    async def async_get_positions(
+        self,
+        *,
+        account_id: str | None = None,
+        symbol: str | None = None,
+    ) -> RequestData:
+        """Asynchronously call `GET /accounts/{id}/positions`."""
+        acct = self._require_account_id(account_id)
+        want_sym = str(symbol).strip().upper() if symbol else None
+
+        def _norm(raw: Any, extra: dict[str, Any]) -> list[TradierPositionData]:
+            rows = extract_tradier_position_rows(raw)
+            at = str(extra.get("asset_type") or self.asset_type)
+            out: list[TradierPositionData] = []
+            for r in rows:
+                sym = str(r.get("symbol") or "").strip().upper()
+                if want_sym and sym != want_sym:
+                    continue
+                out.append(TradierPositionData(r, sym, at, has_been_json_encoded=True).init_data())
+            return out
+
+        return await self.async_request(
+            "get_account_positions",
+            path_params={"account_id": acct},
+            normalize_func=_norm,
+        )
+
+    async def async_get_orders(
+        self,
+        *,
+        account_id: str | None = None,
+        include_tags: bool = True,
+        page: int | None = None,
+        filter_status: str | None = None,
+    ) -> RequestData:
+        """Asynchronously call `GET /accounts/{id}/orders` (`includeTags=true`)."""
+        acct = self._require_account_id(account_id)
+        params: dict[str, Any] = {"includeTags": "true" if include_tags else "false"}
+        if page is not None:
+            params["page"] = int(page)
+        if filter_status:
+            params["filter"] = filter_status
+
+        def _norm(raw: Any, extra: dict[str, Any]) -> list[TradierOrderData]:
+            rows = extract_tradier_order_rows(raw)
+            at = str(extra.get("asset_type") or self.asset_type)
+            return [
+                TradierOrderData(
+                    r,
+                    str(r.get("option_symbol") or r.get("symbol") or ""),
+                    at,
+                    has_been_json_encoded=True,
+                ).init_data()
+                for r in rows
+            ]
+
+        return await self.async_request(
+            "get_account_orders",
+            path_params={"account_id": acct},
+            params=params,
+            normalize_func=_norm,
+        )
+
+    async def async_get_open_orders(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        *,
+        account_id: str | None = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously call `GET /accounts/{id}/orders?includeTags=true` filtering active."""
+        del extra_data, kwargs
+        acct = self._require_account_id(account_id)
+        want_sym = str(symbol).strip().upper() if symbol else None
+        active_raw = {
+            "open",
+            "partially_filled",
+            "pending",
+            "calculated",
+            "held",
+            "accepted_for_bidding",
+        }
+
+        def _norm(raw: Any, extra: dict[str, Any]) -> list[TradierOrderData]:
+            rows = extract_tradier_order_rows(raw)
+            at = str(extra.get("asset_type") or self.asset_type)
+            out: list[TradierOrderData] = []
+            for r in rows:
+                st = str(r.get("status") or "").strip().lower()
+                if st not in active_raw:
+                    continue
+                r_sym = str(r.get("option_symbol") or r.get("symbol") or "").strip().upper()
+                if want_sym and want_sym not in {
+                    r_sym,
+                    str(r.get("symbol") or "").strip().upper(),
+                }:
+                    continue
+                out.append(TradierOrderData(r, r_sym, at, has_been_json_encoded=True).init_data())
+            return out
+
+        return await self.async_request(
+            "get_account_orders",
+            path_params={"account_id": acct},
+            params={"includeTags": "true"},
+            normalize_func=_norm,
+        )
+
+    async def async_query_order(
+        self,
+        symbol: Any,
+        order_id: Any,
+        extra_data: Any = None,
+        *,
+        account_id: str | None = None,
+        include_tags: bool = True,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously call `GET /accounts/{id}/orders/{order_id}?includeTags=true`."""
+        del extra_data, kwargs
+        acct = self._require_account_id(account_id)
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[TRADIER] async_query_order requires a non-empty order_id")
+        sym_str = str(symbol or "").strip().upper()
+        return await self.async_request(
+            "get_single_order",
+            path_params={"account_id": acct, "order_id": oid},
+            params={"includeTags": "true" if include_tags else "false"},
+            normalize_func=lambda raw, extra: [
+                TradierOrderData(
+                    raw,
+                    sym_str,
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+            ],
+        )
+
+    async def async_get_quotes(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        greeks: bool = False,
+        include_lot_size: bool = False,
+    ) -> RequestData:
+        """Asynchronously call `GET /markets/quotes`."""
+        joined = _join_symbols(symbols)
+        params: dict[str, Any] = {"symbols": joined}
+        if greeks:
+            params["greeks"] = "true"
+        if include_lot_size:
+            params["includeLotSize"] = "true"
+        return await self.async_request(
+            "get_quotes",
+            params=params,
+            normalize_func=lambda raw, extra: [
+                TradierTickerData(
+                    r,
+                    str(r.get("symbol") or ""),
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+                for r in unwrap_tradier_items(raw, outer_key="quotes", inner_key="quote")
+            ],
+        )
+
+    async def async_post_quotes(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        greeks: bool = False,
+        include_lot_size: bool = False,
+    ) -> RequestData:
+        """Asynchronously call `POST /markets/quotes` (`operation_kind='read'`)."""
+        joined = _join_symbols(symbols)
+        body: dict[str, Any] = {"symbols": joined}
+        if greeks:
+            body["greeks"] = "true"
+        if include_lot_size:
+            body["includeLotSize"] = "true"
+        return await self.async_request(
+            "post_quotes",
+            body=body,
+            operation_kind="read",
+            encoding="form",
+            normalize_func=lambda raw, extra: [
+                TradierTickerData(
+                    r,
+                    str(r.get("symbol") or ""),
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+                for r in unwrap_tradier_items(raw, outer_key="quotes", inner_key="quote")
+            ],
+        )
+
+    async def async_get_tick(
+        self,
+        symbol: Any,
+        extra_data: Any = None,
+        *,
+        greeks: bool = False,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously call `GET /markets/quotes` for a single symbol."""
+        del extra_data, kwargs
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            raise ContractError("[TRADIER] async_get_tick requires a non-empty symbol")
+        return await self.async_get_quotes(sym, greeks=greeks)
+
+    async def async_get_depth(
+        self,
+        symbol: Any,
+        count: int = 1,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously call `GET /markets/quotes` normalized to `[TradierOrderBookData]`."""
+        del count, extra_data, kwargs
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            raise ContractError("[TRADIER] async_get_depth requires a non-empty symbol")
+        return await self.async_request(
+            "get_quotes",
+            params={"symbols": sym},
+            normalize_func=lambda raw, extra: [
+                TradierOrderBookData(
+                    raw,
+                    sym,
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+            ],
+        )
+
+    async def async_get_kline(
+        self,
+        symbol: Any,
+        period: str,
+        count: int = 100,
+        extra_data: Any = None,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        session_filter: str | None = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously route `1m`/`5m`/`15m` to `timesales` and `1d`/`1w`/`1M` to `history`."""
+        del extra_data, kwargs
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            raise ContractError("[TRADIER] async_get_kline requires a non-empty symbol")
+        endpoint_kind, native_interval = resolve_tradier_bar_endpoint(period)
+        max_items = max(1, int(count))
+
+        def _norm(raw: Any, extra: dict[str, Any]) -> list[TradierBarData]:
+            rows = extract_tradier_bar_rows(raw)
+            sliced = rows[-max_items:]
+            at = str(extra.get("asset_type") or self.asset_type)
+            return [
+                TradierBarData(r, sym, at, has_been_json_encoded=True).init_data() for r in sliced
+            ]
+
+        if endpoint_kind == "timesales":
+            params: dict[str, Any] = {
+                "symbol": sym,
+                "interval": native_interval,
+                "session_filter": session_filter or "all",
+            }
+            if start:
+                params["start"] = start
+            if end:
+                params["end"] = end
+            return await self.async_request("get_timesales", params=params, normalize_func=_norm)
+
+        hist_params: dict[str, Any] = {"symbol": sym, "interval": native_interval}
+        if start:
+            hist_params["start"] = start
+        if end:
+            hist_params["end"] = end
+        if session_filter:
+            hist_params["session_filter"] = session_filter
+        return await self.async_request("get_history", params=hist_params, normalize_func=_norm)
+
+    async def async_get_option_chains(
+        self,
+        symbol: str,
+        expiration: str,
+        *,
+        greeks: bool = True,
+    ) -> RequestData:
+        """Asynchronously call `GET /markets/options/chains`."""
+        sym = str(symbol or "").strip().upper()
+        exp = str(expiration or "").strip()
+        if not sym or not exp:
+            raise ContractError(
+                "[TRADIER] async_get_option_chains requires symbol and expiration (YYYY-MM-DD)"
+            )
+        return await self.async_request(
+            "get_option_chains",
+            params={
+                "symbol": sym,
+                "expiration": exp,
+                "greeks": "true" if greeks else "false",
+            },
+            normalize_func=lambda raw, _extra: [
+                TradierOptionContractData(
+                    r,
+                    str(r.get("symbol") or ""),
+                    "OPT",
+                    has_been_json_encoded=True,
+                ).init_data()
+                for r in extract_tradier_option_chain_rows(raw)
+            ],
+        )
+
+    async def async_get_market_clock(self, *, delayed: bool | None = None) -> RequestData:
+        """Asynchronously call `GET /markets/clock`."""
+        params: dict[str, Any] = {}
+        if delayed is not None:
+            params["delayed"] = "true" if delayed else "false"
+        return await self.async_request("get_clock", params=params or None)
+
+    async def _async_submit_order_form(
+        self,
+        form_body: dict[str, Any],
+        *,
+        account_id: str | None = None,
+        symbol_name: str = "",
+        preview: bool = False,
+        client_order_id: str | None = None,
+    ) -> RequestData:
+        acct = self._require_account_id(account_id)
+        body = {k: v for k, v in form_body.items() if v is not None}
+        if preview:
+            body["preview"] = "true"
+        op_kind: OperationKind = "read" if preview else "write"
+        ep_key = "preview_order" if preview else "place_order"
+        return await self.async_request(
+            ep_key,
+            path_params={"account_id": acct},
+            body=body,
+            operation_kind=op_kind,
+            encoding="form",
+            client_order_id=client_order_id,
+            normalize_func=None
+            if preview
+            else lambda raw, extra: [
+                TradierOrderData(
+                    raw,
+                    symbol_name,
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+            ],
+        )
+
+    async def async_place_equity_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        quantity: Decimal | int | str,
+        order_type: str = "limit",
+        duration: str = "day",
+        price: Decimal | int | str | None = None,
+        stop: Decimal | int | str | None = None,
+        tag: str | None = None,
+        preview: bool = False,
+        account_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> RequestData:
+        """Asynchronously place or preview a `class=equity` order."""
+        sym = str(symbol or "").strip().upper()
+        if not sym or is_occ_option_symbol(sym):
+            raise ContractError(f"[TRADIER] Invalid equity symbol {symbol!r}")
+        norm_side = str(side or "").strip().lower()
+        if norm_side not in {"buy", "buy_to_cover", "sell", "sell_short"}:
+            raise ContractError(f"[TRADIER] Invalid equity side {side!r}")
+        norm_type = str(order_type or "").strip().lower()
+        if norm_type not in {"market", "limit", "stop", "stop_limit"}:
+            raise ContractError(f"[TRADIER] Invalid equity order type {order_type!r}")
+        norm_dur = str(duration or "day").strip().lower()
+        if norm_dur not in {"day", "gtc", "pre", "post"}:
+            raise ContractError(f"[TRADIER] Invalid order duration {duration!r}")
+
+        px_str = _fmt_price(price)
+        stop_str = _fmt_price(stop)
+        if norm_type in {"limit", "stop_limit"} and px_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} order requires price")
+        if norm_type in {"stop", "stop_limit"} and stop_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} order requires stop")
+
+        valid_tag = derive_tradier_order_tag(client_order_id, explicit_tag=tag)
+        body: dict[str, Any] = {
+            "class": "equity",
+            "symbol": sym,
+            "side": norm_side,
+            "quantity": _fmt_qty(quantity),
+            "type": norm_type,
+            "duration": norm_dur,
+            "price": px_str,
+            "stop": stop_str,
+            "tag": valid_tag,
+        }
+        return await self._async_submit_order_form(
+            body,
+            account_id=account_id,
+            symbol_name=sym,
+            preview=preview,
+            client_order_id=client_order_id or valid_tag,
+        )
+
+    async def async_place_option_order(
+        self,
+        *,
+        option_symbol: str,
+        side: str,
+        quantity: Decimal | int | str,
+        order_type: str = "limit",
+        duration: str = "day",
+        price: Decimal | int | str | None = None,
+        stop: Decimal | int | str | None = None,
+        underlying: str | None = None,
+        tag: str | None = None,
+        preview: bool = False,
+        account_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> RequestData:
+        """Asynchronously place or preview a single-leg `class=option` order."""
+        parsed = parse_occ_option_symbol(option_symbol)
+        und = str(underlying or parsed.underlying).strip().upper()
+        norm_side = str(side or "").strip().lower()
+        if norm_side not in {"buy_to_open", "buy_to_close", "sell_to_open", "sell_to_close"}:
+            raise ContractError(f"[TRADIER] Invalid option side {side!r}")
+        norm_type = str(order_type or "").strip().lower()
+        if norm_type not in {"market", "limit", "stop", "stop_limit"}:
+            raise ContractError(f"[TRADIER] Invalid option order type {order_type!r}")
+        norm_dur = str(duration or "day").strip().lower()
+        if norm_dur not in {"day", "gtc", "pre", "post"}:
+            raise ContractError(f"[TRADIER] Invalid order duration {duration!r}")
+
+        px_str = _fmt_price(price)
+        stop_str = _fmt_price(stop)
+        if norm_type in {"limit", "stop_limit"} and px_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} option order requires price")
+        if norm_type in {"stop", "stop_limit"} and stop_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} option order requires stop")
+
+        valid_tag = derive_tradier_order_tag(client_order_id, explicit_tag=tag)
+        body: dict[str, Any] = {
+            "class": "option",
+            "symbol": und,
+            "option_symbol": parsed.occ_symbol,
+            "side": norm_side,
+            "quantity": _fmt_qty(quantity),
+            "type": norm_type,
+            "duration": norm_dur,
+            "price": px_str,
+            "stop": stop_str,
+            "tag": valid_tag,
+        }
+        return await self._async_submit_order_form(
+            body,
+            account_id=account_id,
+            symbol_name=parsed.occ_symbol,
+            preview=preview,
+            client_order_id=client_order_id or valid_tag,
+        )
+
+    async def async_modify_order(
+        self,
+        order_id: str,
+        *,
+        order_type: str,
+        duration: str = "day",
+        price: Decimal | int | str | None = None,
+        stop: Decimal | int | str | None = None,
+        quantity: Any = None,
+        account_id: str | None = None,
+        symbol: str = "",
+    ) -> RequestData:
+        """Asynchronously call `PUT /accounts/{id}/orders/{order_id}` (Change Order)."""
+        if quantity is not None:
+            raise CapabilityNotSupportedError(
+                "[TRADIER] Official Tradier Change Order (PUT /orders/{id}) does not support "
+                "modifying quantity; cancel and place a new order instead."
+            )
+        acct = self._require_account_id(account_id)
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[TRADIER] async_modify_order requires a non-empty order_id")
+        norm_type = str(order_type or "").strip().lower()
+        if norm_type not in {"market", "limit", "stop", "stop_limit", "debit", "credit"}:
+            raise ContractError(f"[TRADIER] Invalid modify_order type {order_type!r}")
+        norm_dur = str(duration or "day").strip().lower()
+        if norm_dur not in {"day", "gtc", "pre", "post"}:
+            raise ContractError(f"[TRADIER] Invalid modify_order duration {duration!r}")
+
+        px_str = _fmt_price(price)
+        stop_str = _fmt_price(stop)
+        if norm_type in {"limit", "stop_limit", "debit", "credit"} and px_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} modify_order requires price")
+        if norm_type in {"stop", "stop_limit"} and stop_str is None:
+            raise ContractError(f"[TRADIER] {norm_type} modify_order requires stop")
+
+        body: dict[str, Any] = {
+            "type": norm_type,
+            "duration": norm_dur,
+        }
+        if px_str is not None:
+            body["price"] = px_str
+        if stop_str is not None:
+            body["stop"] = stop_str
+
+        return await self.async_request(
+            "modify_order",
+            path_params={"account_id": acct, "order_id": oid},
+            body=body,
+            operation_kind="write",
+            encoding="form",
+            normalize_func=lambda raw, extra: [
+                TradierOrderData(
+                    raw,
+                    symbol,
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                ).init_data()
+            ],
+        )
+
+    async def async_cancel_order(
+        self,
+        symbol: Any,
+        order_id: Any,
+        extra_data: Any = None,
+        *,
+        account_id: str | None = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Asynchronously call `DELETE /accounts/{id}/orders/{order_id}`."""
+        del extra_data, kwargs
+        acct = self._require_account_id(account_id)
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[TRADIER] async_cancel_order requires a non-empty order_id")
+        sym_str = str(symbol or "").strip().upper()
+        return await self.async_request(
+            "cancel_order",
+            path_params={"account_id": acct, "order_id": oid},
+            operation_kind="write",
+            normalize_func=lambda raw, extra: [
+                TradierOrderData(
+                    raw,
+                    sym_str,
+                    str(extra.get("asset_type") or self.asset_type),
+                    has_been_json_encoded=True,
+                    is_cancel_ack=True,
+                ).init_data()
+            ],
+        )

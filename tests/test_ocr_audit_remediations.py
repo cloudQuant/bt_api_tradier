@@ -891,6 +891,104 @@ def test_ocr_07_paper_option_meta_fence_canonical_mark_enrichment_and_adjusted_m
         assert opt_pos[0].unrealized_pnl == Decimal("600.00")
 
 
+def test_ocr_08_async_rest_feed_high_level_endpoint_parity() -> None:
+    import asyncio
+
+    import pytest
+    from bt_api_base.containers.orders.order import OrderStatus
+    from bt_api_base.contracts.errors import CapabilityNotSupportedError
+
+    from tests.conftest import build_tradier_mock_transport
+
+    sync_mock = build_tradier_mock_transport()
+
+    class _DelegatingAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return sync_mock.handle_request(request)
+
+    async def _exercise_async_endpoints() -> None:
+        async with TradierRequestDataStock(
+            queue.Queue(),
+            environment="sandbox",
+            account_id="VA00001234",
+            access_token="trd-ocr08-async-tok",
+            async_transport=_DelegatingAsyncTransport(),
+        ) as afeed:
+            prof = (await afeed.async_get_user_profile()).get_data()[0]
+            assert prof.get_account_id() == "VA00001234"
+
+            bal = (await afeed.async_get_balance()).get_data()[0]
+            assert bal.get_available_margin() == pytest.approx(176001.00)
+
+            acct = (await afeed.async_get_account()).get_data()[0]
+            assert acct.get_total_margin() == pytest.approx(128450.75)
+
+            positions = (await afeed.async_get_positions(symbol="AAPL")).get_data()
+            assert len(positions) == 1
+            assert positions[0].get_avg_price() == pytest.approx(218.50)
+
+            orders = (await afeed.async_get_orders()).get_data()
+            assert len(orders) == 3
+            open_ords = (await afeed.async_get_open_orders("AAPL")).get_data()
+            assert len(open_ords) == 2
+            single = (await afeed.async_query_order("AAPL", "9100001")).get_data()[0]
+            assert single.get_order_id() == "9100001"
+
+            tick = (await afeed.async_get_tick("AAPL")).get_data()[0]
+            assert tick.get_last_price() == pytest.approx(225.45)
+            post_q = (await afeed.async_post_quotes(["AAPL"])).get_data()
+            assert len(post_q) == 1
+            depth = (await afeed.async_get_depth("AAPL")).get_data()[0]
+            assert depth.get_bid_price_list() == [pytest.approx(225.40)]
+            bars_1m = (await afeed.async_get_kline("AAPL", "1m", count=2)).get_data()
+            assert len(bars_1m) == 2
+            bars_1d = (await afeed.async_get_kline("AAPL", "1d", count=2)).get_data()
+            assert len(bars_1d) == 2
+            chains = (await afeed.async_get_option_chains("AAPL", "2026-12-18")).get_data()
+            assert len(chains) == 2
+            clock = (await afeed.async_get_market_clock()).get_input_data()
+            assert clock["clock"]["state"] == "open"
+
+            placed_eq = (
+                await afeed.async_place_equity_order(
+                    symbol="AAPL",
+                    side="buy",
+                    quantity=10,
+                    order_type="limit",
+                    price=Decimal("224.50"),
+                )
+            ).get_data()[0]
+            assert placed_eq.get_order_status() == OrderStatus.SUBMITTED
+
+            placed_opt = (
+                await afeed.async_place_option_order(
+                    option_symbol="AAPL261218C00200000",
+                    side="buy_to_open",
+                    quantity=1,
+                    order_type="limit",
+                    price=Decimal("31.80"),
+                )
+            ).get_data()[0]
+            assert placed_opt.get_order_status() == OrderStatus.SUBMITTED
+
+            with pytest.raises(CapabilityNotSupportedError):
+                await afeed.async_modify_order(
+                    "9100099", order_type="limit", price=Decimal("225.00"), quantity=20
+                )
+            mod = (
+                await afeed.async_modify_order(
+                    "9100099", order_type="limit", price=Decimal("225.00")
+                )
+            ).get_data()[0]
+            assert mod.get_order_id() == "9100099"
+
+            canc = (await afeed.async_cancel_order("AAPL", "9100099")).get_data()[0]
+            assert canc.get_order_status() == OrderStatus.CANCELED
+
+    asyncio.run(_exercise_async_endpoints())
+
+
+
 
 
 
