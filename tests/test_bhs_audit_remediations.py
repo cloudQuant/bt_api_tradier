@@ -1081,3 +1081,20 @@ def test_bhs_09_host_env_isolation_async_context_manager_and_error_table_consist
         assert classified.definite_reject != classified.execution_unknown, (
             f"Non-exclusive reject/unknown classification on {key}"
         )
+
+
+def test_bhs_10_ci_workflow_least_privilege_python_matrix_and_mit_license() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read" in ci_text
+    assert "persist-credentials: false" in ci_text
+    for py_ver in ('"3.11"', '"3.12"', '"3.13"'):
+        assert py_ver in ci_text
+
+    license_path = repo_root / "LICENSE"
+    assert license_path.is_file()
+    license_text = license_path.read_text(encoding="utf-8")
+    assert "MIT License" in license_text
+    assert "Permission is hereby granted, free of charge" in license_text
